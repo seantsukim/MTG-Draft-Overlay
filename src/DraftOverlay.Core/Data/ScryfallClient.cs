@@ -66,11 +66,25 @@ public sealed class ScryfallClient
             .ToList();
     }
 
-    /// <summary>All cards in a set (following pagination). Double-faced cards use their front face image.</summary>
-    public async Task<IReadOnlyList<ScryfallCard>> GetSetCardsAsync(string setCode, CancellationToken ct = default)
+    /// <summary>
+    /// Every printing in a set (following pagination), so borderless, showcase and extended-art versions are
+    /// recognised too. Double-faced cards use their front face image.
+    /// </summary>
+    public Task<IReadOnlyList<ScryfallCard>> GetSetCardsAsync(string setCode, CancellationToken ct = default) =>
+        SearchAsync($"set:{setCode.ToLowerInvariant()}", "order=set", int.MaxValue, setCode, ct);
+
+    /// <summary>
+    /// The newest printings of a card, for 17Lands cards that live outside the set (Special Guests, bonus sheets,
+    /// reprints): a draft shows the printing made for it, which is usually one of the newest.
+    /// </summary>
+    public Task<IReadOnlyList<ScryfallCard>> GetNewestPrintsAsync(string name, int max = 3, CancellationToken ct = default) =>
+        SearchAsync($"!\"{name}\"", "order=released&dir=desc", max, $"'{name}'", ct);
+
+    private async Task<IReadOnlyList<ScryfallCard>> SearchAsync(string query, string order, int max, string what, CancellationToken ct)
     {
         var cards = new List<ScryfallCard>();
-        Uri? next = new(_base, $"cards/search?q={Uri.EscapeDataString($"set:{setCode.ToLowerInvariant()}")}&unique=cards&order=set");
+        var setCode = what;
+        Uri? next = new(_base, $"cards/search?q={Uri.EscapeDataString(query)}&unique=prints&include_extras=true&include_variations=true&{order}");
         while (next is not null)
         {
             var page = next;
@@ -89,9 +103,9 @@ public sealed class ScryfallClient
                 return (list, nextUri);
             }, ct).ConfigureAwait(false);
             cards.AddRange(pageCards);
-            next = nextPage;
+            next = cards.Count >= max ? null : nextPage;
         }
-        return cards;
+        return cards.Count > max ? cards.GetRange(0, max) : cards;
     }
 
     /// <summary>Exact-name lookup, for 17Lands cards that live outside the main set (bonus sheets, special guests).</summary>

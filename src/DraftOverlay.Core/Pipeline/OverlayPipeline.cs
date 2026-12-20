@@ -28,7 +28,7 @@ public sealed record OverlayItem(
 /// </summary>
 public sealed class OverlayPipeline
 {
-    private readonly CardDetector _detector;
+    private readonly Func<GrayImage, IReadOnlyList<RectF>> _detect;
     private readonly CardIdentifier _identifier;
     private readonly CardTracker _tracker = new();
     private readonly object _gate = new();
@@ -37,9 +37,12 @@ public sealed class OverlayPipeline
 
     public OverlayPipeline(CardDetector? detector = null, CardIdentifier? identifier = null)
     {
-        _detector = detector ?? new CardDetector();
+        _detect = (detector ?? new CardDetector()).Detect;
         _identifier = identifier ?? new CardIdentifier();
     }
+
+    /// <summary>For tests: a detector that can be made to miss cards on purpose.</summary>
+    internal OverlayPipeline(Func<GrayImage, IReadOnlyList<RectF>> detect) : this() => _detect = detect;
 
     /// <summary>The set's reference cards. Swapping it (choosing another set) drops all cached identifications.</summary>
     public CardIndex? Index
@@ -55,6 +58,20 @@ public sealed class OverlayPipeline
         set => _ratings = value ?? RatingsView.Empty;
     }
 
+    /// <summary>Is the card a missed track stands for still at its last place? One fingerprint, no search.</summary>
+    private static bool StillThere(CardIndex index, Frame frame, Track track, Identification held)
+    {
+        var fp = CardFingerprint.Compute(frame.Image, track.Rect, frame.Chroma);
+        return held.IsIdentified
+            ? index.StillMatches(held.Name!, fp)
+            : fp.Distance(track.Fingerprint) <= 20;
+    }
+
+    private long _frameNo;
+
+    /// <summary>Frames a named card may fail to match before its label changes (3 frames = 0.75 s at 4 fps).</summary>
+    internal const int ChangeFrames = 3;
+
     /// <summary>Identifications actually computed (not served from a track's cache). Exposed for tests/diagnostics.</summary>
     public int IdentifyCalls { get; private set; }
 
@@ -66,26 +83,61 @@ public sealed class OverlayPipeline
             if (index is null) return [];
             var ratings = _ratings;
 
-            var rects = _detector.Detect(frame.Image);
+            var rects = _detect(frame.Image);
             var detections = new List<(RectF, CardFingerprint)>(rects.Count);
             foreach (var r in rects) detections.Add((r, CardFingerprint.Compute(frame.Image, r, frame.Chroma)));
 
             var items = new List<OverlayItem>(rects.Count);
+            long frameNo = ++_frameNo;
             foreach (var track in _tracker.Update(detections))
             {
-                if (track.Missed > 0) continue;
-                // Unnamed cards are retried every frame (the card may still be animating in).
-                if (!track.HasIdentification || track.Identification is { IsIdentified: false })
+                if (track.Missed > 0)
                 {
-                    (track.Identification, track.DisplayRect) = Identify(index, frame, track);
+                    // Not detected this frame. Keep the label steady if the same card is still there; a card that has
+                    // gone (picked, scrolled away, window closed) loses its label at once.
+                    if (track.Identification is not { } held || !StillThere(index, frame, track, held))
+                    {
+                        _tracker.Drop(track);
+                        continue;
+                    }
+                }
+                else if (!track.HasIdentification || (track.Identification is not { IsIdentified: true } && frameNo >= track.RetryAt))
+                {
+                    var previous = track.ContentChanged ? track.Identification : null;
+                    var (id, adjust) = Identify(index, frame, track);
                     track.HasIdentification = true;
+                    track.ContentChanged = false;
+                    if (previous is { IsIdentified: true } && id is not { IsIdentified: true })
+                    {
+                        // The card looks different but cannot be named anew: a hover glow, an animation, or a box that
+                        // jumped to another outline for a moment. Keep the name while the card still fits it, or for
+                        // a few frames, so the label does not blink; a real change wins after that.
+                        if (index.StillMatches(previous.Name!, track.Fingerprint) || ++track.ChangeStreak < ChangeFrames)
+                        {
+                            (id, adjust) = (previous, track.DisplayRect);
+                            if (track.ChangeStreak > 0) (track.HasIdentification, track.ContentChanged) = (false, true);
+                        }
+                        else track.ChangeStreak = 0;
+                    }
+                    else
+                    {
+                        track.ChangeStreak = 0;
+                        if (previous is { IsIdentified: true } && id?.Name == previous.Name)
+                            adjust = track.DisplayRect; // same card: keep its outline exactly where it was
+                    }
+                    (track.Identification, track.DisplayRect) = (id, adjust);
+                    // Unnamed Magic cards may still be animating in: retry soon. Anything else: about once a second.
+                    track.RetryAt = frameNo + (id is null ? 4 : 2);
                     IdentifyCalls++;
                 }
-                var id = track.Identification;
-                if (id is null) continue; // card-shaped, but not a Magic card
-                var rect = track.DisplayRect?.Invoke(track.Rect) ?? track.Rect;
-                items.Add(ToItem(track.Id, rect.Scale(frame.Scale, frame.OriginX, frame.OriginY), id, ratings));
+                var shown = track.Identification;
+                if (shown is null) continue; // card-shaped, but not a Magic card
+                var rect = track.DisplayRect?.Invoke(track.StableRect) ?? track.StableRect;
+                items.Add(ToItem(track.Id, rect.Scale(frame.Scale, frame.OriginX, frame.OriginY), shown, ratings));
             }
+            // A "?" inside or over a named card is a second outline of that card (art window, text box): drop it.
+            items.RemoveAll(u => u.Status == CardStatus.Unidentified &&
+                items.Any(n => n.Status != CardStatus.Unidentified && u.ScreenRect.IntersectionArea(n.ScreenRect) > 0.3 * Math.Min(u.ScreenRect.Area, n.ScreenRect.Area)));
             return items;
         }
     }
@@ -98,13 +150,13 @@ public sealed class OverlayPipeline
     /// </summary>
     private (Identification?, Func<RectF, RectF>?) Identify(CardIndex index, Frame frame, Track track)
     {
-        var best = _identifier.Identify(index, track.Fingerprint, track.Rect.Height);
+        var best = _identifier.Identify(index, track.Fingerprint, track.Rect.Height * frame.Scale);
         Func<RectF, RectF>? bestAdjust = null;
         if (best is { IsIdentified: true, ArtDistance: <= 8 }) return (best, null); // clearly right
         foreach (var adjust in Adjustments)
         {
             var rect = adjust(track.Rect);
-            var id = _identifier.Identify(index, CardFingerprint.Compute(frame.Image, rect, frame.Chroma), rect.Height);
+            var id = _identifier.Identify(index, CardFingerprint.Compute(frame.Image, rect, frame.Chroma), rect.Height * frame.Scale);
             if (Rank(id) > Rank(best)) (best, bestAdjust) = (id, adjust);
             if (best is { IsIdentified: true, ArtDistance: <= 8 }) break;
         }

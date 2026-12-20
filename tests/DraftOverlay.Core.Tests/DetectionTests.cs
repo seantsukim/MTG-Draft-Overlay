@@ -258,4 +258,26 @@ public class DetectionTests
         Assert.Equal($"{expected.GihWinRate!.Value * 100:0.0}%", br.SubLabel);
         Assert.NotEqual(all.SubLabel, br.SubLabel);
     }
+
+    [Fact]
+    public void CardsJoinedByABadgeAcrossTheGap_AreStillFoundSeparately()
+    {
+        // MTG Arena puts a dark flip-arrow badge on the left border of double-faced cards. It reaches into the gap
+        // and touches the neighbouring card, so the two outlines become one wide shape.
+        var screen = TestImages.Background(960, 540);
+        var left = TestImages.CardRect(100, 120, 240);
+        var right = TestImages.CardRect(left.Right + 16, 120, 240);
+        TestImages.DrawMtgCard(screen, left, seed: 3);
+        TestImages.DrawMtgCard(screen, right, seed: 4);
+        for (int y = 170; y < 205; y++)
+            for (int x = (int)left.Right - 2; x < (int)right.X + 22; x++)
+                screen[x, y] = (byte)((x - (int)left.Right + 2) % 34 < 2 || y is 170 or 204 ? 230 : 30);
+        var (pipeline, frame) = Setup(screen);
+
+        var items = pipeline.Process(frame);
+
+        Assert.Equal(2, items.Count);
+        Assert.Contains(items, i => i.CardName == TestImages.NameFor(3) && i.ScreenRect.IoU(left) > 0.8);
+        Assert.Contains(items, i => i.CardName == TestImages.NameFor(4) && i.ScreenRect.IoU(right) > 0.8);
+    }
 }
