@@ -57,6 +57,11 @@ public sealed class IdentifierOptions
     /// (desktop icons, thumbnails) are left alone; small cards that can be named are still labelled.
     /// </summary>
     public double MinUnidentifiedHeight { get; set; } = 70;
+    /// <summary>
+    /// Below this height (screen pixels) a name needs every test at once (strong art match, agreeing colours and a
+    /// clearly Magic frame): at icon size the art is a few pixels, and desktop icons can match by chance.
+    /// </summary>
+    public double SmallCardStrictHeight { get; set; } = 60;
 }
 
 /// <summary>
@@ -72,11 +77,18 @@ public sealed class CardIndex
     public byte TypicalBorder { get; }
     public int ReferenceCount => _tree.Count;
 
+    private readonly Dictionary<string, List<CardFingerprint>> _byName = new(StringComparer.Ordinal);
+
     public CardIndex(string setCode, IEnumerable<ReferenceCard> references)
     {
         SetCode = setCode;
         var refs = references.ToList();
-        foreach (var r in refs) _tree.Add(r);
+        foreach (var r in refs)
+        {
+            _tree.Add(r);
+            if (!_byName.TryGetValue(r.Name, out var prints)) _byName[r.Name] = prints = new();
+            prints.Add(r.Fingerprint);
+        }
         FrameTemplate = BuildTemplate(refs);
         var borders = refs.Select(r => r.Fingerprint.Border).Order().ToList();
         TypicalBorder = borders.Count == 0 ? (byte)0 : borders[borders.Count / 2];
@@ -84,6 +96,14 @@ public sealed class CardIndex
 
     public List<(ReferenceCard Card, int Distance)> Shortlist(CardFingerprint fp, int radius) =>
         _tree.FindWithin(new ReferenceCard("", fp), radius);
+
+    /// <summary>
+    /// True when <paramref name="fp"/> still looks like one of the printings of <paramref name="name"/>: looser than a
+    /// fresh identification, because the card was already named and only needs confirming.
+    /// </summary>
+    public bool StillMatches(string name, CardFingerprint fp, int maxArtDistance = 20, float minColor = 0.7f) =>
+        _byName.TryGetValue(name, out var prints)
+        && prints.Any(p => fp.ArtDistance(p) <= maxArtDistance || fp.ColorSimilarity(p) >= minColor);
 
     /// <summary>Pearson correlation between a candidate's layout thumbnail and the set's mean card layout.</summary>
     public double FrameScore(CardFingerprint fp)
@@ -135,7 +155,11 @@ public sealed class CardIdentifier
                 bool strong = d <= _o.StrongArtDistance;
                 // A strong art match needs a Magic-like frame, or else colours that agree too (special frames).
                 // A weaker art match must also look like this Magic card: its frame and its border colour.
-                bool accepted = (strong && (frame >= _o.MinMatchedFrameScore || color >= _o.FrameFreeColorSimilarity))
+                // (Not for tiny boxes: at icon size the art is a few pixels and any match can be chance.)
+                bool frameFree = color >= _o.FrameFreeColorSimilarity && pixelHeight >= _o.MinUnidentifiedHeight;
+                bool accepted = pixelHeight < _o.SmallCardStrictHeight
+                    ? strong && color >= _o.MinColorSimilarity && frame >= _o.MinFrameScore
+                    : (strong && (frame >= _o.MinMatchedFrameScore || frameFree))
                     || (color >= _o.MinColorSimilarity && frame >= _o.MinColorMatchFrameScore
                         && Math.Abs(fp.Border - card.Fingerprint.Border) <= borderTolerance);
                 // Prefer agreement on both shape and colour: score = colour minus a penalty per differing hash bit.

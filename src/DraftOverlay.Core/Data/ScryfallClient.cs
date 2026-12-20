@@ -84,7 +84,7 @@ public sealed class ScryfallClient
     {
         var cards = new List<ScryfallCard>();
         var setCode = what;
-        Uri? next = new(_base, $"cards/search?q={Uri.EscapeDataString(query)}&unique=prints&{order}");
+        Uri? next = new(_base, $"cards/search?q={Uri.EscapeDataString(query)}&unique=prints&include_extras=true&include_variations=true&{order}");
         while (next is not null)
         {
             var page = next;

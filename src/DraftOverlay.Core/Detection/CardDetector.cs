@@ -55,6 +55,7 @@ public sealed class CardDetector
         BuildEdgeMap(img);
 
         var candidates = new List<RectF>();
+        var guesses = new List<RectF>();
         var px = img.Pixels;
         for (int start = 0; start < w * h; start++)
         {
@@ -66,7 +67,7 @@ public sealed class CardDetector
             if (aspect > _o.CardAspect + _o.AspectTolerance && bh < h * 0.9)
             {
                 // Cards side by side whose outlines touch (a flip badge reaching into the gap) form one wide shape.
-                SplitWide(minX, minY, maxX, maxY, w, candidates);
+                SplitWide(minX, minY, maxX, maxY, w, guesses);
                 continue;
             }
             if (Math.Abs(aspect - _o.CardAspect) > _o.AspectTolerance) continue;
@@ -74,7 +75,16 @@ public sealed class CardDetector
             if (PerimeterCoverage(rect, w) < _o.MinPerimeterCoverage) continue;
             candidates.Add(rect);
         }
-        ProposeFromSides(w, h, candidates);
+        ProposeFromSides(w, h, candidates, guesses);
+        // A guess (split piece or side pair) must not cover a card already found from its closed outline: such a box
+        // spans parts of several cards and would hide the real one.
+        foreach (var g in guesses)
+        {
+            bool coversKnown = false;
+            foreach (var c in candidates)
+                if (g.IntersectionArea(c) > 0.3 * Math.Min(c.Area, g.Area)) { coversKnown = true; break; }
+            if (!coversKnown) candidates.Add(g);
+        }
         return SuppressNested(candidates);
     }
 
@@ -167,7 +177,7 @@ public sealed class CardDetector
     /// run about one card-width to its right or left. Either side may be the broken one, so each run is tried as a
     /// full side in both directions. O(P) for the runs plus O(S x columns in the width window) for S runs.
     /// </summary>
-    private void ProposeFromSides(int w, int h, List<RectF> candidates)
+    private void ProposeFromSides(int w, int h, List<RectF> candidates, List<RectF> guesses)
     {
         int fromOutlines = candidates.Count;
         var runs = new List<(int Y0, int Y1)>?[w];
@@ -249,7 +259,7 @@ public sealed class CardDetector
                     if (known) continue;
                     // A box spanning a card plus the gap to its neighbour has a hole in its top and bottom edges.
                     if (!Unbroken(rect, (int)rect.Y, w) || !Unbroken(rect, (int)rect.Bottom - 1, w)) continue;
-                    if (PerimeterCoverage(rect, w) >= _o.MinSidePairCoverage) candidates.Add(rect);
+                    if (PerimeterCoverage(rect, w) >= _o.MinSidePairCoverage) guesses.Add(rect);
                 }
             }
         }
