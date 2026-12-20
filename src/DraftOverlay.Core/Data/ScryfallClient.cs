@@ -4,6 +4,12 @@ namespace DraftOverlay.Core.Data;
 
 public sealed record ScryfallCard(string Id, string Name, string SetCode, string ImageUrl);
 
+/// <summary>A draftable set. <see cref="BonusSets"/> are companion sheets whose cards appear in the same boosters.</summary>
+public sealed record DraftSet(string Code, string Name, DateOnly? Released, IReadOnlyList<string> BonusSets)
+{
+    public override string ToString() => $"{Code}  {Name}";
+}
+
 /// <summary>
 /// Scryfall REST client used only to get the reference images that card detection matches against.
 /// Follows Scryfall's API rules: a descriptive User-Agent and Accept header, and at most ~10 requests per second
@@ -26,6 +32,38 @@ public sealed class ScryfallClient
         _http = http;
         _retry = retry ?? new RetryPolicy();
         _base = baseUri ?? DefaultBase;
+    }
+
+    private static readonly HashSet<string> MainTypes = ["expansion", "core", "draft_innovation", "masters"];
+    private static readonly HashSet<string> BonusTypes = ["masterpiece", "spellbook", "expansion", "draft_innovation"];
+
+    /// <summary>Released sets that are drafted, newest first, each with its bonus-sheet sets.</summary>
+    public Task<IReadOnlyList<DraftSet>> GetDraftSetsAsync(DateOnly today, CancellationToken ct = default) =>
+        _retry.ExecuteAsync<IReadOnlyList<DraftSet>>(async c =>
+        {
+            using var doc = await GetJsonAsync(new Uri(_base, "sets"), "Scryfall set list", c, notFoundIsEmpty: false).ConfigureAwait(false);
+            return ParseDraftSets(doc!.RootElement, today);
+        }, ct);
+
+    internal static IReadOnlyList<DraftSet> ParseDraftSets(JsonElement root, DateOnly today)
+    {
+        var all = new List<(string Code, string Name, string Type, DateOnly? Released, string? Parent, bool Digital)>();
+        foreach (var e in root.GetProperty("data").EnumerateArray())
+        {
+            string? code = e.TryGetProperty("code", out var c) ? c.GetString() : null;
+            string? name = e.TryGetProperty("name", out var n) ? n.GetString() : null;
+            if (code is null || name is null) continue;
+            DateOnly? released = e.TryGetProperty("released_at", out var r) && DateOnly.TryParse(r.GetString(), out var d) ? d : null;
+            all.Add((code.ToUpperInvariant(), name, e.TryGetProperty("set_type", out var t) ? t.GetString() ?? "" : "", released,
+                e.TryGetProperty("parent_set_code", out var p) ? p.GetString()?.ToUpperInvariant() : null,
+                e.TryGetProperty("digital", out var dg) && dg.ValueKind == JsonValueKind.True));
+        }
+        return all
+            .Where(s => MainTypes.Contains(s.Type) && s.Parent is null && s.Released is { } rel && rel <= today && rel.Year >= 2019)
+            .OrderByDescending(s => s.Released)
+            .Select(s => new DraftSet(s.Code, s.Name, s.Released,
+                all.Where(b => b.Parent == s.Code && BonusTypes.Contains(b.Type)).Select(b => b.Code).ToList()))
+            .ToList();
     }
 
     /// <summary>All cards in a set (following pagination). Double-faced cards use their front face image.</summary>

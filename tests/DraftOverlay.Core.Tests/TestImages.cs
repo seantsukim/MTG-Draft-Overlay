@@ -62,19 +62,34 @@ internal static class TestImages
 
     public static string NameFor(int seed) => $"Test Card {seed}";
 
-    /// <summary>A set of <paramref name="count"/> synthetic cards, rated with spread-out GIH win rates.</summary>
-    public static CardIndex BuildIndex(int count, int firstSeed = 1)
+    /// <summary>Reference index of <paramref name="count"/> synthetic cards.</summary>
+    public static CardIndex BuildIndex(int count, int firstSeed = 1) =>
+        new("TST", Enumerable.Range(firstSeed, count).Select(s => new ReferenceCard(NameFor(s), CardFingerprint.Compute(ReferenceImage(s)))));
+
+    /// <summary>
+    /// 17Lands-style game counts for the same cards: every card played in white-blue and black-red decks, with GIH win
+    /// rates spread between 48% and 60% (and different in the two colour pairs, so filtering by colours matters).
+    /// </summary>
+    public static GameTotals BuildTotals(int count, int firstSeed = 1)
     {
-        var refs = new List<ReferenceCard>();
-        var ratings = new List<CardRating>();
-        for (int s = firstSeed; s < firstSeed + count; s++)
+        var names = Enumerable.Range(firstSeed, count).Select(NameFor).ToList();
+        var totals = new GameTotals(names);
+        for (int i = 0; i < count; i++)
         {
-            refs.Add(new ReferenceCard(NameFor(s), CardFingerprint.Compute(ReferenceImage(s))));
+            int s = firstSeed + i;
             double wr = 0.48 + 0.12 * ((s * 37) % 100) / 100.0;
-            ratings.Add(new CardRating(NameFor(s), "W", "common", wr, 5000));
+            totals.AddInHand(DeckColors.White | DeckColors.Blue, i, 3000, (long)(3000 * wr));
+            totals.AddInHand(DeckColors.Black | DeckColors.Red, i, 2000, (long)(2000 * (1.08 - wr)));
         }
-        return new CardIndex("TST", refs, new GradeCalculator().Apply(ratings));
+        totals.AddGames(DeckColors.White | DeckColors.Blue, 50_000, 28_000);
+        totals.AddGames(DeckColors.Black | DeckColors.Red, 40_000, 21_000);
+        return totals;
     }
+
+    public static RatingsView BuildRatings(int count, int firstSeed = 1, DeckColors colors = DeckColors.None) =>
+        RatingsView.Build(BuildTotals(count, firstSeed), colors);
+
+    public static OverlayPipeline Pipeline(CardIndex index, RatingsView ratings) => new() { Index = index, Ratings = ratings };
 
     private static void Draw(GrayImage img, RectF r, Func<double, double, int> shade)
     {
