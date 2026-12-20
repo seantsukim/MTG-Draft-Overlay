@@ -93,9 +93,15 @@ GDI screen capture of the chosen monitor (4 fps, full size up to 1440p, averaged
   → OverlayWindow (WPF): click-through, top-most, never focused, excluded from screen capture
 ```
 
-To decide which cards to recognise, the app takes every card in the set and its bonus sheets that appears in
-17Lands' games, plus any other card 17Lands saw in them (looked up by name). It then downloads each card's Scryfall
-picture once.
+To decide which cards to recognise, the app takes every printing (regular, borderless, showcase...) of every card
+in the set and its bonus sheets that appears in 17Lands' games. It also takes the newest printings of any other card
+17Lands saw in them, such as Special Guests. It then downloads each picture once.
+
+Cards are found two ways:
+- Their closed outline.
+- Where an outline touches something else (MTG Arena's flip-arrow badge on double-faced cards reaches across the
+  gap to the next card), by cutting the merged shape at the gap between cards, or by pairing the card's two long
+  vertical sides.
 
 ### Complexity and resource use
 
@@ -124,7 +130,7 @@ A 1080p frame with 14 cards takes about 40 to 60 ms on one core; an unchanged fr
 ## Tests
 
 ```bash
-dotnet test tests/DraftOverlay.Core.Tests     # cross-platform, runs anywhere (60 tests)
+dotnet test tests/DraftOverlay.Core.Tests     # cross-platform, runs anywhere (61 tests)
 dotnet test tests/DraftOverlay.App.Tests      # Windows only, needs an interactive desktop (sends real mouse input)
 ```
 
@@ -153,6 +159,13 @@ App tests (Windows) cover:
 
 ### Checked against real data and pictures
 
+- **Real screenshots (FRA)**, run through the pipeline with live 17Lands and Scryfall data:
+  - Draftmancer pack (14 cards at 182×257 px): all 14 named and labelled. That includes a borderless land and a
+    Special Guests card.
+  - MTG Arena deck builder (27 cards at about 118×160 px, dark background): 24 named and labelled, 0 wrong, and no
+    "?" on desktop icons. Not labelled: Lyra, Archangel of Dawn (its box is not found), and Gideon's Memorial and
+    Memory Trap (their art doesn't closely match any Scryfall picture).
+
 - **End to end with live data**:
   - Set list from Scryfall, the FDN Premier Draft file from 17Lands (791,159 games), and the set's pictures.
   - First run took 37 s; later runs use the cache.
@@ -172,8 +185,10 @@ App tests (Windows) cover:
 - **New sets.** 17Lands publishes a set's public file a few weeks after release. Until then the app says so.
 - Thresholds were tuned on Scryfall pictures composited onto screens, not on live MTG Arena captures. If a card is
   missed or shows "?", you can adjust `DetectorOptions` and `IdentifierOptions`. An Arena screenshot helps.
-- Cards that touch each other or other UI with no gap can merge into one box and be missed. Draft screens normally
-  leave gaps between cards.
+- Cards that overlap, or touch other UI with no gap at all, can still be missed. Cards side by side with a small gap,
+  even when joined by a badge, are handled.
+- A screenshot does not show the overlay: the overlay is hidden from screen capture on purpose, so it can't confuse
+  its own card detection (or appear in your stream or recordings).
 - The "?" marks rely on the standard black-bordered frame. A borderless or showcase card that cannot be matched gets
   no marks.
 - The overlay must be excluded from screen capture (Windows 10 2004+). On older Windows the app logs a warning.

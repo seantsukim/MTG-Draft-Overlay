@@ -98,13 +98,13 @@ public sealed class OverlayPipeline
     /// </summary>
     private (Identification?, Func<RectF, RectF>?) Identify(CardIndex index, Frame frame, Track track)
     {
-        var best = _identifier.Identify(index, track.Fingerprint, track.Rect.Height);
+        var best = _identifier.Identify(index, track.Fingerprint, track.Rect.Height * frame.Scale);
         Func<RectF, RectF>? bestAdjust = null;
         if (best is { IsIdentified: true, ArtDistance: <= 8 }) return (best, null); // clearly right
         foreach (var adjust in Adjustments)
         {
             var rect = adjust(track.Rect);
-            var id = _identifier.Identify(index, CardFingerprint.Compute(frame.Image, rect, frame.Chroma), rect.Height);
+            var id = _identifier.Identify(index, CardFingerprint.Compute(frame.Image, rect, frame.Chroma), rect.Height * frame.Scale);
             if (Rank(id) > Rank(best)) (best, bestAdjust) = (id, adjust);
             if (best is { IsIdentified: true, ArtDistance: <= 8 }) break;
         }

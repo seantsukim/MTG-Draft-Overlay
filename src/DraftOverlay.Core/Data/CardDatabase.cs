@@ -17,7 +17,7 @@ public sealed record StoredTotals(GameTotals Totals, string? Version, DateTimeOf
 public sealed class CardDatabase
 {
     /// <summary>Bump when the fingerprint algorithm changes so stale fingerprints are recomputed.</summary>
-    public const int FingerprintVersion = 3;
+    public const int FingerprintVersion = 4;
 
     private readonly string _connectionString;
 
@@ -62,15 +62,13 @@ public sealed class CardDatabase
             CREATE TABLE IF NOT EXISTS game_decks (
                 set_code TEXT NOT NULL, format TEXT NOT NULL, deck INTEGER NOT NULL, games INTEGER NOT NULL, wins INTEGER NOT NULL,
                 PRIMARY KEY (set_code, format, deck));
-            CREATE TABLE IF NOT EXISTS fingerprints (
-                set_code TEXT NOT NULL, name TEXT NOT NULL, scryfall_id TEXT NOT NULL, image_url TEXT NOT NULL,
+            DROP TABLE IF EXISTS fingerprints;
+            CREATE TABLE IF NOT EXISTS card_prints (
+                set_code TEXT NOT NULL, scryfall_id TEXT NOT NULL, name TEXT NOT NULL, image_url TEXT NOT NULL,
                 full_hash INTEGER NOT NULL, art_hash INTEGER NOT NULL, layout BLOB NOT NULL, border INTEGER NOT NULL,
-                version INTEGER NOT NULL,
-                PRIMARY KEY (set_code, name));
+                art_color BLOB NOT NULL, version INTEGER NOT NULL,
+                PRIMARY KEY (set_code, scryfall_id));
             """);
-        // Databases from the first version have no art_color column.
-        using var check = Cmd(c, "SELECT COUNT(*) FROM pragma_table_info('fingerprints') WHERE name = 'art_color'");
-        if ((long)check.ExecuteScalar()! == 0) Exec(c, "ALTER TABLE fingerprints ADD COLUMN art_color BLOB");
     }
 
     public void SaveTotals(string setCode, string format, GameTotals totals, string? version, DateTimeOffset? published, DateTime checkedUtc)
@@ -156,7 +154,7 @@ public sealed class CardDatabase
         using var c = Open();
         var fp = f.Fingerprint;
         Exec(c, """
-            INSERT OR REPLACE INTO fingerprints (set_code, name, scryfall_id, image_url, full_hash, art_hash, layout, border, art_color, version)
+            INSERT OR REPLACE INTO card_prints (set_code, name, scryfall_id, image_url, full_hash, art_hash, layout, border, art_color, version)
             VALUES ($s, $n, $i, $u, $fh, $ah, $l, $b, $ac, $v)
             """,
             ("$s", setCode), ("$n", f.Name), ("$i", f.ScryfallId), ("$u", f.ImageUrl),
@@ -164,13 +162,13 @@ public sealed class CardDatabase
             ("$l", ToBytes(fp.Layout)), ("$b", (int)fp.Border), ("$ac", ToBytes(fp.ArtColor)), ("$v", FingerprintVersion));
     }
 
-    /// <summary>Fingerprints for a set computed with the current algorithm version, keyed by <see cref="CardRating.NameKey"/>.</summary>
+    /// <summary>Fingerprints for a set computed with the current algorithm version, keyed by Scryfall id (one per printing).</summary>
     public Dictionary<string, StoredFingerprint> LoadFingerprints(string setCode)
     {
         using var c = Open();
         using var q = Cmd(c, """
             SELECT name, scryfall_id, image_url, full_hash, art_hash, layout, border, art_color
-            FROM fingerprints WHERE set_code = $s AND version = $v
+            FROM card_prints WHERE set_code = $s AND version = $v
             """, ("$s", setCode), ("$v", FingerprintVersion));
         var result = new Dictionary<string, StoredFingerprint>();
         using var r = q.ExecuteReader();
@@ -179,7 +177,7 @@ public sealed class CardDatabase
             var fp = new CardFingerprint(unchecked((ulong)r.GetInt64(3)), unchecked((ulong)r.GetInt64(4)),
                 ToFloats((byte[])r.GetValue(5)), (byte)r.GetInt32(6), ToFloats((byte[])r.GetValue(7)));
             var name = r.GetString(0);
-            result[CardRating.NameKey(name)] = new StoredFingerprint(name, r.GetString(1), r.GetString(2), fp);
+            result[r.GetString(1)] = new StoredFingerprint(name, r.GetString(1), r.GetString(2), fp);
         }
         return result;
     }

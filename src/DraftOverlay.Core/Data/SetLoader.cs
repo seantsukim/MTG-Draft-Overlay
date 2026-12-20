@@ -76,7 +76,7 @@ public sealed class SetLoader
             try
             {
                 foreach (var c in await _scryfall.GetSetCardsAsync(code, ct).ConfigureAwait(false))
-                    wanted.TryAdd(CardRating.NameKey(c.Name), c);
+                    wanted.TryAdd(c.Id, c); // every printing: regular, borderless, showcase...
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
@@ -87,12 +87,14 @@ public sealed class SetLoader
         var overall = totals.Ratings(DeckColors.None);
         if (scryfallOk)
         {
-            foreach (var r in overall.Where(r => r.GihGames > 0 && !CardRating.IsBasicLand(r.Name)))
+            var covered = wanted.Values.Select(c => CardRating.NameKey(c.Name))
+                .Concat(fingerprints.Values.Select(f => CardRating.NameKey(f.Name))).ToHashSet();
+            foreach (var r in overall.Where(r => r.GihGames > 0 && !CardRating.IsBasicLand(r.Name) && !covered.Contains(r.Key)))
             {
-                if (wanted.ContainsKey(r.Key) || fingerprints.ContainsKey(r.Key)) continue;
                 try
                 {
-                    if (await _scryfall.GetByNameAsync(r.Name, ct).ConfigureAwait(false) is { } byName) wanted[r.Key] = byName;
+                    foreach (var print in await _scryfall.GetNewestPrintsAsync(r.Name, ct: ct).ConfigureAwait(false))
+                        wanted.TryAdd(print.Id, print);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
@@ -107,7 +109,8 @@ public sealed class SetLoader
         if (totals.TotalGames >= MinGamesToTrimCardList)
         {
             var played = overall.Where(r => r.GihGames > 0).Select(r => r.Key).ToHashSet();
-            foreach (var key in wanted.Keys.Where(k => !played.Contains(k)).ToList()) wanted.Remove(key);
+            foreach (var (id, card) in wanted.ToList())
+                if (!played.Contains(CardRating.NameKey(card.Name))) wanted.Remove(id);
         }
 
         var missing = wanted.Where(kv => !fingerprints.ContainsKey(kv.Key)).Select(kv => kv.Value).ToList();
@@ -124,7 +127,7 @@ public sealed class SetLoader
                     lock (gate)
                     {
                         _db.SaveFingerprint(setCode, stored);
-                        fingerprints[CardRating.NameKey(card.Name)] = stored;
+                        fingerprints[card.Id] = stored;
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !c.IsCancellationRequested)

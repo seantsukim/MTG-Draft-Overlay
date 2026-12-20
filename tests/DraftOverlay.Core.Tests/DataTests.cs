@@ -438,7 +438,7 @@ public class CardDatabaseAndLoaderTests : IDisposable
         Assert.Equal(totals.Names, loaded.Totals.Names);
         Assert.Equal(totals.TotalGames, loaded.Totals.TotalGames);
         Assert.Equal(totals.Ratings(DeckColors.Blue), loaded.Totals.Ratings(DeckColors.Blue));
-        var f = fps["a"].Fingerprint;
+        var f = fps["id-a"].Fingerprint;
         Assert.Equal((fp.FullHash, fp.ArtHash, fp.Border), (f.FullHash, f.ArtHash, f.Border));
         Assert.Equal(fp.Layout, f.Layout);
         Assert.Equal(fp.ArtColor, f.ArtColor);
