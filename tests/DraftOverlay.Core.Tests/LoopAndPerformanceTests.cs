@@ -17,13 +17,14 @@ public class CaptureLoopTests
     }
 
     private static readonly CardIndex Index = TestImages.BuildIndex(10);
+    private static readonly RatingsView Ratings = TestImages.BuildRatings(10);
     private static readonly CaptureLoopOptions Fast = new() { Interval = TimeSpan.FromMilliseconds(20), ForceRefresh = TimeSpan.FromHours(1) };
 
     [Fact]
     public async Task StartsAndStopsCleanly_LeavingNoThreadBehind()
     {
         var source = new ScriptedSource(_ => TestImages.Background(320, 180, noisy: false));
-        var loop = new CaptureLoop(source, new OverlayPipeline { Index = Index }, _ => { }, Fast);
+        var loop = new CaptureLoop(source, TestImages.Pipeline(Index, Ratings), _ => { }, Fast);
 
         loop.Start();
         await Task.Delay(150);
@@ -44,7 +45,7 @@ public class CaptureLoopTests
     public async Task CanBeRestartedAfterStopping()
     {
         var source = new ScriptedSource(_ => TestImages.Background(320, 180, noisy: false));
-        var loop = new CaptureLoop(source, new OverlayPipeline { Index = Index }, _ => { }, Fast);
+        var loop = new CaptureLoop(source, TestImages.Pipeline(Index, Ratings), _ => { }, Fast);
         for (int i = 0; i < 3; i++)
         {
             loop.Start();
@@ -59,7 +60,7 @@ public class CaptureLoopTests
     {
         var still = TestImages.Background(320, 180, noisy: false);
         var source = new ScriptedSource(_ => still);
-        await using var loop = new CaptureLoop(source, new OverlayPipeline { Index = Index }, _ => { }, Fast);
+        await using var loop = new CaptureLoop(source, TestImages.Pipeline(Index, Ratings), _ => { }, Fast);
 
         loop.Start();
         await Task.Delay(400);
@@ -77,7 +78,7 @@ public class CaptureLoopTests
         var empty = TestImages.Background(640, 360, noisy: false);
         var source = new ScriptedSource(n => n is >= 3 and <= 6 ? withCard : empty);
         var published = new List<IReadOnlyList<OverlayItem>>();
-        await using var loop = new CaptureLoop(source, new OverlayPipeline { Index = Index },
+        await using var loop = new CaptureLoop(source, TestImages.Pipeline(Index, Ratings),
             items => { lock (published) published.Add(items); }, Fast);
 
         loop.Start();
@@ -96,7 +97,7 @@ public class CaptureLoopTests
     {
         var source = new ScriptedSource(n => n % 2 == 0 ? throw new InvalidOperationException("capture failed") : TestImages.Background(160, 90, noisy: false));
         int errors = 0;
-        await using var loop = new CaptureLoop(source, new OverlayPipeline { Index = Index }, _ => { },
+        await using var loop = new CaptureLoop(source, TestImages.Pipeline(Index, Ratings), _ => { },
             new CaptureLoopOptions { Interval = TimeSpan.FromMilliseconds(5) });
         loop.Error += _ => Interlocked.Increment(ref errors);
 
@@ -137,7 +138,7 @@ public class PerformanceTests
         var screen = TestImages.Background(960, 540);
         for (int i = 0; i < 15; i++)
             TestImages.DrawMtgCard(screen, TestImages.CardRect(15 + i % 8 * 115, 15 + i / 8 * 230, 150), seed: 1 + i * 13);
-        var pipeline = new OverlayPipeline { Index = index };
+        var pipeline = TestImages.Pipeline(index, TestImages.BuildRatings(250));
         var frame = new Frame(screen, 2, 0, 0);
         Assert.Equal(15, pipeline.Process(frame).Count); // warm-up + correctness
 
@@ -162,7 +163,7 @@ public class PerformanceTests
             var screen = TestImages.Background(1280, 720);
             for (int i = 0; i < cards; i++)
                 TestImages.DrawMtgCard(screen, TestImages.CardRect(10 + i % 16 * 78, 10 + i / 16 * 150, 105), seed: 1 + i % 60);
-            var pipeline = new OverlayPipeline { Index = index };
+            var pipeline = TestImages.Pipeline(index, TestImages.BuildRatings(60));
             var frame = new Frame(screen, 1, 0, 0);
             pipeline.Process(frame);
             var sw = Stopwatch.StartNew();

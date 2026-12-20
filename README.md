@@ -1,73 +1,101 @@
 # MTG-Draft-Overlay
 
 A Windows overlay for Magic: The Gathering drafts. It watches your screen and puts each card's **17Lands letter
-grade** and **GIH WR** (Games-in-Hand win rate) on top of the card, colour coded. It works for one card or a whole
-15-card pack, at any card size. Clicks and scrolling pass straight through to the game or website underneath.
+grade** and **GIH WR** (games-in-hand win rate) on the card, colour coded. It works for one card or a full 15-card
+pack, at any card size. Clicks and scrolling go straight through to the game or website underneath.
 
 ```
 ┌──────────────┐
-│ Card Name    │   green outline = A grades, yellow = C, red = F
+│ Card Name    │   outline in the grade's colour: green = A, yellow = C, red = F
 │ ┌──────────┐ │
 │ │   art    │ │
-│ │┌────────┐│ │   ← badge: "B+ 58.3%"
-│ └┤B+ 58.3%├┘ │
-│  └────────┘  │   dashed orange outline + "?" = looks like an MTG card but could not be identified
-│ rules text   │   grey "--" = identified, but 17Lands has too few games to grade it
+│ └──────────┘ │
+│ rules text   │
+│(B+│ 58.3%)   │   ← pill at the bottom-left: grade + GIH win rate
 └──────────────┘
+  ⌜        ⌝      orange corner marks + "?" = a Magic card the overlay cannot name
+  ⌞        ⌟      grey "n/a" = named, but 17Lands has too few games (or it is a basic land)
 ```
 
 ## Use it
 
-Requirements: Windows 10 2004 or newer, and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+Requirements: Windows 10 version 2004 or newer, and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
 
 ```bash
 dotnet run --project src/DraftOverlay.App -c Release
 ```
 
-1. Pick a **set code** (the list comes from 17Lands; you can also type one, e.g. `FDN`) and a **format**
-   (PremierDraft, QuickDraft, ...), then press **Load set**. The first load of a set downloads its card images from
-   Scryfall (about 30 to 60 s). After that the set loads from the local cache in about a second.
-2. Choose the **monitor** the game is on. The overlay turns on automatically.
-3. Draft. Badges appear on every Magic card on screen and follow cards as they move or are replaced.
+1. **Set**: the list comes from Scryfall, newest first, and includes bonus sheets such as Special Guests. By default
+   it picks the newest set that is old enough for 17Lands to have published its data.
+2. **Format**: only formats that 17Lands has published data for are shown (Premier Draft, Traditional Draft, Quick
+   Draft, Sealed, ...).
+3. Press **Start overlay**. The first time you use a set, the app downloads 17Lands' game file (Premier Draft
+   files are about 30 to 120 MB) and the card pictures from Scryfall. This takes about half a minute and shows a
+   progress bar. After that, the set starts from the local cache in about a second.
+4. Optional: click your **deck colours** (W U B R G) at any time during the draft. The numbers switch to decks of
+   those colours.
 
 | Action | How |
 |---|---|
-| Show or hide the overlay | `Ctrl+Alt+O`, the checkbox, or the tray icon menu |
-| Quit completely | `Ctrl+Alt+Q`, the **Exit** button, closing the window, or tray icon → Exit |
+| Show or hide the overlay | `Ctrl+Alt+O`, or the Start / Stop button |
+| Quit completely | `Ctrl+Alt+Q`, or close the window |
 
-Closing the window ends the process: the capture thread is stopped and joined, and the tray icon is removed.
-Only one copy can run at a time.
+Closing the window ends the process: the capture thread is stopped and joined, and the overlay window is closed.
+Only one copy can run at a time; starting a second one brings the first window forward.
+
+## Where the numbers come from
+
+The app uses the **[17Lands public datasets](https://www.17lands.com/public_datasets)** (CC BY 4.0): one gzip CSV
+per set and format, holding **every game 17Lands has recorded for that set**. So grades and win rates cover the
+whole history of the format, not just recent days.
+
+- **GIH WR** = games won ÷ games played, counting each game where the card was in the opening hand or drawn.
+  This is the same definition 17Lands uses.
+- **Letter grade**: the card's GIH WR compared with the average of all graded cards in the set. The average is the
+  middle of C, and each step (C → C+ → B- …) is 0.33 standard deviations. Cards need at least **500 GIH games** to
+  be graded. Basic lands are never graded.
+- **Deck colours**:
+  - Nothing chosen: all decks.
+  - One colour: every deck that includes it.
+  - Two or more: decks of exactly those colours.
+
+  If a card has too few games in the chosen decks, it shows its all-decks number instead, drawn lighter and marked
+  "all". If fewer than 10 cards can be graded for the chosen colours, every card uses all decks.
+
+For example, FDN Premier Draft (checked Dec 2026) has 791,159 games. Liliana, Dreadhorde General comes out A+
+at 64.1%, and the average deck win rate is 54.6%.
+
+The whole file is downloaded once (resuming if the connection drops), added up in a single streaming pass, and
+reduced to a few counts per card and per deck-colour combination. Only those counts are stored, in a local
+**SQLite** database (`%LOCALAPPDATA%\MtgDraftOverlay\cards.db`), so memory use stays low. Once a day the app checks
+whether 17Lands has updated the file (a HEAD request comparing ETag / Last-Modified). It downloads again only if the
+file changed. If 17Lands or Scryfall is down, the cached data is used.
+
+**Retries.** Every request uses `RetryPolicy`: exponential backoff with jitter, honouring `Retry-After`, for network
+errors, timeouts, 408, 429 and 5xx responses. Permanent errors such as 404 are not retried. If one card picture
+still fails, that card shows "?" and the rest of the set still loads. Retries are shown in the window.
 
 ## How it works
 
 ```
-GDI screen capture (4 fps, ~1080p or less)
+GDI screen capture of the chosen monitor (4 fps, full size up to 1440p, averaged down above that)
   → skip if the screen did not change (64x36 thumbnail diff)
   → CardDetector: Sobel edges → connected components → boxes with the 63:88 card aspect ratio
      whose outline really is an edge
-  → CardFingerprint: resample each box to a fixed size (so size on screen does not matter):
-     DCT perceptual hash of the whole card + of the art box, frame-layout thumbnail, border brightness
+  → CardFingerprint: resample each box to a fixed size (so its size on screen does not matter):
+     perceptual hash of the whole card and of the art, a 16x12 colour grid of the art,
+     a frame-layout thumbnail, and the border brightness
   → CardTracker: match boxes to last frame's cards, so moving cards keep their identification
   → CardIdentifier:
-       nearest reference card (BK-tree over Hamming distance) within the threshold  → grade + GIH WR
-       no match, but frame layout + black border look like Magic                    → "?" warning outline
-       anything else (other card games, playing cards, windows, photos)             → nothing drawn
-  → OverlayForm: click-through, top-most, never focused, excluded from screen capture
+       art hash close to a set card (BK-tree shortlist), confirmed by its colours → grade + GIH WR
+       no match, but frame layout + black border look like Magic                 → "?" corner marks
+       anything else (other card games, playing cards, windows, photos)          → nothing drawn
+  → OverlayWindow (WPF): click-through, top-most, never focused, excluded from screen capture
 ```
 
-**Data.** `SetLoader` pulls ratings from 17Lands (`/card_ratings/data`; `ever_drawn_win_rate` is GIH WR) and card
-images from Scryfall (`/cards/search`, following its rate-limit and User-Agent rules). It stores ratings and image
-fingerprints in a local **SQLite** database (`%LOCALAPPDATA%\MtgDraftOverlay\cards.db`). Ratings are refreshed
-when they are more than 6 hours old. If a site is down, cached data is used.
-
-**Retries.** Every request uses `RetryPolicy`: exponential backoff with jitter, honouring `Retry-After`, for network
-errors, timeouts, 408, 429 and 5xx responses. Permanent errors such as 404 are not retried. If a single card
-image still fails, that card is skipped and listed in the log; the rest of the set still loads.
-
-**Letter grades.** 17Lands does not publish how it calculates grades. This tool uses the common community method:
-the z-score of a card's GIH WR against the set mean, in bands of one third of a standard deviation (A+ ≥ +2.0σ …
-D- ≥ −1.67σ, otherwise F). Only cards with at least 200 GIH games are graded. Change the bands and minimum in
-`GradeCalculator`.
+To decide which cards to recognise, the app takes every card in the set and its bonus sheets that appears in
+17Lands' games, plus any other card 17Lands saw in them (looked up by name). It then downloads each card's Scryfall
+picture once.
 
 ### Complexity and resource use
 
@@ -75,97 +103,91 @@ With P = pixels analysed, N = card-shaped boxes on screen, and M = cards in the 
 
 | Step | Time | Memory |
 |---|---|---|
-| Capture, grayscale, edges, components | O(P) | O(P), buffers reused across frames |
+| Capture, luma/chroma, edges, components | O(P) | O(P), buffers reused across frames |
 | Box filtering + nested-box suppression (sort + spatial grid) | O(N log N) | O(N) |
 | Tracking (grid candidates, IoU sort, greedy match) | O(N log N) | O(N) |
 | Identification (BK-tree) | O(log M) per card on average, only for new or changed cards | O(M) |
-| Reference data (SQLite + in-memory index) | built once per set in O(M log M) | O(M) |
+| Ratings for a deck-colour choice | O(M × 32) when the choice changes | O(M × 32) |
+| 17Lands game file | one streaming pass when downloaded | O(M × 32) counts, file deleted afterwards |
 
-Per frame this is O(P + N log N), and stored data is O(M). The BK-tree is logarithmic in practice. Its theoretical
-worst case is O(M) per lookup, but M is at most a few hundred cards.
+Per frame this is O(P + N log N), and stored data is O(M).
 
 To keep CPU and GPU use low:
 - Capture runs on one below-normal-priority background thread at 4 fps.
 - Unchanged frames are skipped.
-- Screens larger than 1080p are analysed at reduced resolution.
 - Already identified cards are not re-identified.
-- Only the changed parts of the overlay are repainted.
-- Nothing runs on the GPU apart from normal window composition.
+- The overlay window is hidden while no cards are on screen.
+- The overlay is drawn in software, so the GPU is left to the game.
 
-A 1080p frame with 15 cards and a 250-card set takes about 10 to 30 ms on one core. That is checked by
-`PerformanceTests`.
+A 1080p frame with 14 cards takes about 40 to 60 ms on one core; an unchanged frame costs about 1 ms.
 
 ## Tests
 
 ```bash
-dotnet test tests/DraftOverlay.Core.Tests     # cross-platform, runs anywhere (51 tests)
+dotnet test tests/DraftOverlay.Core.Tests     # cross-platform, runs anywhere (60 tests)
 dotnet test tests/DraftOverlay.App.Tests      # Windows only, needs an interactive desktop (sends real mouse input)
 ```
 
 Core tests run on procedurally drawn screens (synthetic MTG cards, another game's yellow-bordered cards, and
-playing cards) with faked HTTP. They cover:
+playing cards), with faked HTTP and generated 17Lands files. They cover:
 - 1, 8 and 15 cards on screen
 - card heights from 40 to 520 px
-- no overlay on an empty screen
-- no overlay on non-MTG cards
-- the "?" warning for unrecognised MTG cards
+- no overlay on an empty screen, and none on non-MTG cards
+- the "?" marks for unrecognised MTG cards
 - overlays following moving cards
 - cards refreshing in place (a new pack)
-- retries for 17Lands, Scryfall and image downloads
-- cache fallback when the sites are down
+- the 17Lands file parser, GIH counting, grade bands and the 500-game minimum
+- deck-colour filtering and the all-decks fallback
+- download resume after a dropped connection, and re-downloading only when 17Lands updates a file
+- retries for 17Lands, Scryfall and pictures, and cache fallback when the sites are down
 - capture loop start, stop and restart with no leftover thread
-- skipping unchanged frames
 - frame time, and roughly linear scaling with card count
 
 App tests (Windows) cover:
 - real mouse clicks and wheel scrolls passing through a drawn badge to the window underneath
 - the overlay never taking focus
-- the window's click-through styles
-- the process starting and exiting cleanly when its window is closed
+- the click-through, no-activate and capture-exclusion window styles
+- the overlay hiding when there are no cards
+- the process starting, and exiting cleanly when its window is closed
 - single-instance behaviour
 
-### Checked against real card images
+### Checked against real data and pictures
 
-During development the pipeline was run on 96 real TRK card images from Scryfall. Each card was pasted onto
-dark-gradient screens at 100, 160, 260 and 420 px tall, 4 to 16 cards per screen, and re-compressed as JPEG at
-quality 75. Those images are not included in the repo.
+- **End to end with live data**:
+  - Set list from Scryfall, the FDN Premier Draft file from 17Lands (791,159 games), and the set's pictures.
+  - First run took 37 s; later runs use the cache.
+  - 14 real card pictures were laid out like a pick screen at 1920×1080, with 4 different random draws.
+  - Result: all 56 cards were named correctly and labelled with their grade and win rate.
+- **Recognition stress test**:
+  - 96 real TRK cards at 100, 160, 260 and 420 px tall.
+  - Pasted onto plain screens, and onto "Arena-like" screens with noise, blur, colour, brightness and contrast
+    shifts, and a hover glow. JPEG quality 75.
+  - Result: 762 of 768 placements were named correctly, 0 wrong. The 6 misses were on the distorted screens, and
+    those cards were simply not labelled.
+  - With only half the cards loaded as the "set", the other half were shown as "?" 376 times and not shown 8
+    times. None was given a wrong name.
 
-| Card height | Correct | Wrong card | "?" shown | Missed |
-|---|---|---|---|---|
-| 100 px | 96 | 0 | 0 | 0 |
-| 160 px | 96 | 0 | 0 | 0 |
-| 260 px | 94 | 0 | 2 | 0 |
-| 420 px | 96 | 0 | 0 | 0 |
+## Known limits
 
-- The same card matched at hash distance 0 to 8; two different cards were never closer than 30. The match
-  threshold is 28.
-- With only half the cards loaded as the "set", the other 96 cards × 4 sizes were shown as "?" 188 times and not
-  shown 4 times. None was given a wrong name.
-
-## Tuning and known limits
-
-- **17Lands data availability.** At the time of writing (Dec 2026), the public `card_ratings/data` endpoint returns
-  meaningful game counts only for the current set. It ignores date parameters, and older sets come back with
-  almost no games. For those sets, cards are still recognised but shown with a grey "--" badge, and the app logs a
-  warning.
-- Thresholds were tuned on synthetic screens and on Scryfall images composited onto screens, not on live MTG Arena
-  captures. Arena renders cards slightly differently, so you may need to adjust `DetectorOptions` (edge threshold, minimum card height) and `IdentifierOptions` (match distance, frame
-  score, border tolerance).
-- Cards that touch each other or other UI elements with no gap can merge into one box and be missed. Draft screens
-  normally leave gaps between cards.
-- Borderless, showcase and other special frames are recognised when they match their own Scryfall image. If such a
-  card cannot be matched, it gets no "?" warning, because the warning relies on the standard black-bordered frame.
-- The overlay must be excluded from screen capture (Windows 10 2004+). On older Windows the badges can interfere
-  with detection; the app logs a warning in that case.
+- **New sets.** 17Lands publishes a set's public file a few weeks after release. Until then the app says so.
+- Thresholds were tuned on Scryfall pictures composited onto screens, not on live MTG Arena captures. If a card is
+  missed or shows "?", you can adjust `DetectorOptions` and `IdentifierOptions`. An Arena screenshot helps.
+- Cards that touch each other or other UI with no gap can merge into one box and be missed. Draft screens normally
+  leave gaps between cards.
+- The "?" marks rely on the standard black-bordered frame. A borderless or showcase card that cannot be matched gets
+  no marks.
+- The overlay must be excluded from screen capture (Windows 10 2004+). On older Windows the app logs a warning.
 - Please be gentle with 17Lands and Scryfall. Data is cached, and requests are spaced and retried with backoff.
 
 ## Project layout
 
 ```
-src/DraftOverlay.Core     net8.0, cross-platform: detection, hashing, tracking, 17Lands/Scryfall clients, SQLite cache
-src/DraftOverlay.App      net8.0-windows WinForms: control window, overlay window, GDI capture, tray icon, hotkeys
+src/DraftOverlay.Core     net8.0, cross-platform: 17Lands/Scryfall clients, game-file aggregation, grades,
+                          SQLite cache, detection, hashing, tracking, identification, capture loop
+src/DraftOverlay.App      net8.0-windows WPF: control window, overlay window, GDI capture, hotkeys
 tests/...                 xUnit tests for both
 ```
 
-Card data courtesy of [17Lands](https://www.17lands.com/card_data); card images from [Scryfall](https://scryfall.com).
-This is an unofficial fan tool, not affiliated with Wizards of the Coast, 17Lands or Scryfall.
+Win rates from the [17Lands public datasets](https://www.17lands.com/public_datasets) (CC BY 4.0); card list and
+pictures from [Scryfall](https://scryfall.com). This is an unofficial fan tool, not affiliated with or endorsed by
+Wizards of the Coast, 17Lands or Scryfall.

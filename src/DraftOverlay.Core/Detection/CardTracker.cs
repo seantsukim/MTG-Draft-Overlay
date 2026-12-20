@@ -10,8 +10,8 @@ public sealed class Track
     /// <summary>Cached identification; cleared when the card's content changes (e.g. a new pack in the same slot).</summary>
     public Identification? Identification { get; set; }
     public bool HasIdentification { get; set; }
-    /// <summary>True when the card matched using the box grown by the border width (outer edge was not visible).</summary>
-    public bool UseOuterRect { get; set; }
+    /// <summary>Correction from the detected box to the card's true outline, found while identifying (null = none).</summary>
+    public Func<RectF, RectF>? DisplayRect { get; set; }
     public int Missed { get; set; }
 }
 
@@ -60,7 +60,7 @@ public sealed class CardTracker
             {
                 track.Identification = null;
                 track.HasIdentification = false;
-                track.UseOuterRect = false;
+                track.DisplayRect = null;
             }
             track.Rect = rect;
             track.Fingerprint = fp;

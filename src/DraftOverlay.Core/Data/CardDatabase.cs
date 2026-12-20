@@ -6,14 +6,18 @@ namespace DraftOverlay.Core.Data;
 
 public sealed record StoredFingerprint(string Name, string ScryfallId, string ImageUrl, CardFingerprint Fingerprint);
 
+/// <summary>Cached 17Lands totals for a set and format, with the file version they came from.</summary>
+public sealed record StoredTotals(GameTotals Totals, string? Version, DateTimeOffset? Published, DateTime CheckedUtc);
+
 /// <summary>
-/// Local SQLite cache (one row per card, so O(N) storage). Keeps 17Lands ratings and Scryfall fingerprints between
-/// runs, so images are downloaded once per set and the overlay still works if a site is down.
+/// Local SQLite cache, one row per card (and per card and deck colours for game counts): O(N) storage. Keeps the
+/// 17Lands game counts and Scryfall fingerprints between runs, so each file and picture is downloaded once and the
+/// overlay still works when a site is down.
 /// </summary>
 public sealed class CardDatabase
 {
-    /// <summary>Bump when the fingerprint algorithm changes so stale hashes are recomputed.</summary>
-    public const int FingerprintVersion = 2;
+    /// <summary>Bump when the fingerprint algorithm changes so stale fingerprints are recomputed.</summary>
+    public const int FingerprintVersion = 3;
 
     private readonly string _connectionString;
 
@@ -23,11 +27,13 @@ public sealed class CardDatabase
         EnsureCreated();
     }
 
+    public static string DefaultFolder =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MtgDraftOverlay");
+
     public static CardDatabase OpenDefault()
     {
-        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MtgDraftOverlay");
-        Directory.CreateDirectory(dir);
-        return new CardDatabase($"Data Source={Path.Combine(dir, "cards.db")}");
+        Directory.CreateDirectory(DefaultFolder);
+        return new CardDatabase($"Data Source={Path.Combine(DefaultFolder, "cards.db")}");
     }
 
     private SqliteConnection Open()
@@ -40,150 +46,172 @@ public sealed class CardDatabase
     private void EnsureCreated()
     {
         using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE IF NOT EXISTS ratings (
-                set_code   TEXT NOT NULL,
-                format     TEXT NOT NULL,
-                name       TEXT NOT NULL,
-                color      TEXT NOT NULL,
-                rarity     TEXT NOT NULL,
-                gih_wr     REAL,
-                gih_games  INTEGER NOT NULL,
-                image_url  TEXT,
-                PRIMARY KEY (set_code, format, name));
-            CREATE TABLE IF NOT EXISTS ratings_fetch (
-                set_code   TEXT NOT NULL,
-                format     TEXT NOT NULL,
-                fetched_utc TEXT NOT NULL,
+        Exec(c, """
+            DROP TABLE IF EXISTS ratings;
+            DROP TABLE IF EXISTS ratings_fetch;
+            CREATE TABLE IF NOT EXISTS game_files (
+                set_code TEXT NOT NULL, format TEXT NOT NULL, version TEXT, published TEXT, checked_utc TEXT NOT NULL,
                 PRIMARY KEY (set_code, format));
+            CREATE TABLE IF NOT EXISTS game_cards (
+                set_code TEXT NOT NULL, format TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT NOT NULL,
+                PRIMARY KEY (set_code, format, idx));
+            CREATE TABLE IF NOT EXISTS game_counts (
+                set_code TEXT NOT NULL, format TEXT NOT NULL, idx INTEGER NOT NULL, deck INTEGER NOT NULL,
+                copies INTEGER NOT NULL, wins INTEGER NOT NULL,
+                PRIMARY KEY (set_code, format, idx, deck));
+            CREATE TABLE IF NOT EXISTS game_decks (
+                set_code TEXT NOT NULL, format TEXT NOT NULL, deck INTEGER NOT NULL, games INTEGER NOT NULL, wins INTEGER NOT NULL,
+                PRIMARY KEY (set_code, format, deck));
             CREATE TABLE IF NOT EXISTS fingerprints (
-                set_code   TEXT NOT NULL,
-                name       TEXT NOT NULL,
-                scryfall_id TEXT NOT NULL,
-                image_url  TEXT NOT NULL,
-                full_hash  INTEGER NOT NULL,
-                art_hash   INTEGER NOT NULL,
-                layout     BLOB NOT NULL,
-                border     INTEGER NOT NULL,
-                version    INTEGER NOT NULL,
+                set_code TEXT NOT NULL, name TEXT NOT NULL, scryfall_id TEXT NOT NULL, image_url TEXT NOT NULL,
+                full_hash INTEGER NOT NULL, art_hash INTEGER NOT NULL, layout BLOB NOT NULL, border INTEGER NOT NULL,
+                version INTEGER NOT NULL,
                 PRIMARY KEY (set_code, name));
-            """;
-        cmd.ExecuteNonQuery();
+            """);
+        // Databases from the first version have no art_color column.
+        using var check = Cmd(c, "SELECT COUNT(*) FROM pragma_table_info('fingerprints') WHERE name = 'art_color'");
+        if ((long)check.ExecuteScalar()! == 0) Exec(c, "ALTER TABLE fingerprints ADD COLUMN art_color BLOB");
     }
 
-    public void SaveRatings(string setCode, string format, IReadOnlyList<CardRating> ratings, DateTime fetchedUtc)
+    public void SaveTotals(string setCode, string format, GameTotals totals, string? version, DateTimeOffset? published, DateTime checkedUtc)
     {
         using var c = Open();
         using var tx = c.BeginTransaction();
-        using (var del = c.CreateCommand())
+        foreach (var table in new[] { "game_cards", "game_counts", "game_decks" })
+            Exec(c, $"DELETE FROM {table} WHERE set_code = $s AND format = $f", ("$s", setCode), ("$f", format));
+
+        using (var ins = Cmd(c, "INSERT INTO game_cards (set_code, format, idx, name) VALUES ($s, $f, $i, $n)"))
         {
-            del.CommandText = "DELETE FROM ratings WHERE set_code = $s AND format = $f";
-            del.Parameters.AddWithValue("$s", setCode);
-            del.Parameters.AddWithValue("$f", format);
-            del.ExecuteNonQuery();
-        }
-        using (var ins = c.CreateCommand())
-        {
-            ins.CommandText = """
-                INSERT OR REPLACE INTO ratings (set_code, format, name, color, rarity, gih_wr, gih_games, image_url)
-                VALUES ($s, $f, $n, $c, $r, $w, $g, $u)
-                """;
-            var pS = ins.Parameters.Add("$s", SqliteType.Text);
-            var pF = ins.Parameters.Add("$f", SqliteType.Text);
-            var pN = ins.Parameters.Add("$n", SqliteType.Text);
-            var pC = ins.Parameters.Add("$c", SqliteType.Text);
-            var pR = ins.Parameters.Add("$r", SqliteType.Text);
-            var pW = ins.Parameters.Add("$w", SqliteType.Real);
-            var pG = ins.Parameters.Add("$g", SqliteType.Integer);
-            var pU = ins.Parameters.Add("$u", SqliteType.Text);
-            foreach (var r in ratings)
+            var p = Params(ins, "$s", "$f", "$i", "$n");
+            for (int i = 0; i < totals.Names.Count; i++)
             {
-                pS.Value = setCode; pF.Value = format; pN.Value = r.Name; pC.Value = r.Color; pR.Value = r.Rarity;
-                pW.Value = (object?)r.GihWinRate ?? DBNull.Value;
-                pG.Value = r.GihGames;
-                pU.Value = (object?)r.ImageUrl ?? DBNull.Value;
+                (p[0].Value, p[1].Value, p[2].Value, p[3].Value) = (setCode, format, i, totals.Names[i]);
                 ins.ExecuteNonQuery();
             }
         }
-        using (var up = c.CreateCommand())
+        using (var ins = Cmd(c, "INSERT INTO game_counts (set_code, format, idx, deck, copies, wins) VALUES ($s, $f, $i, $d, $c, $w)"))
         {
-            up.CommandText = "INSERT OR REPLACE INTO ratings_fetch (set_code, format, fetched_utc) VALUES ($s, $f, $t)";
-            up.Parameters.AddWithValue("$s", setCode);
-            up.Parameters.AddWithValue("$f", format);
-            up.Parameters.AddWithValue("$t", fetchedUtc.ToString("O", CultureInfo.InvariantCulture));
-            up.ExecuteNonQuery();
+            var p = Params(ins, "$s", "$f", "$i", "$d", "$c", "$w");
+            foreach (var (card, deck, copies, wins) in totals.EachCount())
+            {
+                (p[0].Value, p[1].Value, p[2].Value, p[3].Value, p[4].Value, p[5].Value) = (setCode, format, card, (int)deck, copies, wins);
+                ins.ExecuteNonQuery();
+            }
         }
+        using (var ins = Cmd(c, "INSERT INTO game_decks (set_code, format, deck, games, wins) VALUES ($s, $f, $d, $g, $w)"))
+        {
+            var p = Params(ins, "$s", "$f", "$d", "$g", "$w");
+            foreach (var (deck, games, wins) in totals.EachDeck())
+            {
+                (p[0].Value, p[1].Value, p[2].Value, p[3].Value, p[4].Value) = (setCode, format, (int)deck, games, wins);
+                ins.ExecuteNonQuery();
+            }
+        }
+        Exec(c, "INSERT OR REPLACE INTO game_files (set_code, format, version, published, checked_utc) VALUES ($s, $f, $v, $p, $t)",
+            ("$s", setCode), ("$f", format), ("$v", (object?)version ?? DBNull.Value),
+            ("$p", published is { } pub ? pub.ToString("O", CultureInfo.InvariantCulture) : DBNull.Value),
+            ("$t", checkedUtc.ToString("O", CultureInfo.InvariantCulture)));
         tx.Commit();
     }
 
-    public (IReadOnlyList<CardRating> Ratings, DateTime? FetchedUtc) LoadRatings(string setCode, string format)
+    /// <summary>Records that the 17Lands file was checked and had not changed.</summary>
+    public void TouchTotals(string setCode, string format, DateTime checkedUtc)
     {
         using var c = Open();
-        DateTime? fetched = null;
-        using (var q = c.CreateCommand())
+        Exec(c, "UPDATE game_files SET checked_utc = $t WHERE set_code = $s AND format = $f",
+            ("$s", setCode), ("$f", format), ("$t", checkedUtc.ToString("O", CultureInfo.InvariantCulture)));
+    }
+
+    public StoredTotals? LoadTotals(string setCode, string format)
+    {
+        using var c = Open();
+        string? version;
+        DateTimeOffset? published;
+        DateTime checkedUtc;
+        using (var q = Cmd(c, "SELECT version, published, checked_utc FROM game_files WHERE set_code = $s AND format = $f", ("$s", setCode), ("$f", format)))
+        using (var r = q.ExecuteReader())
         {
-            q.CommandText = "SELECT fetched_utc FROM ratings_fetch WHERE set_code = $s AND format = $f";
-            q.Parameters.AddWithValue("$s", setCode);
-            q.Parameters.AddWithValue("$f", format);
-            if (q.ExecuteScalar() is string s)
-                fetched = DateTime.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+            if (!r.Read()) return null;
+            version = r.IsDBNull(0) ? null : r.GetString(0);
+            published = r.IsDBNull(1) ? null : DateTimeOffset.Parse(r.GetString(1), CultureInfo.InvariantCulture);
+            checkedUtc = DateTime.Parse(r.GetString(2), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
         }
-        var list = new List<CardRating>();
-        using (var q = c.CreateCommand())
-        {
-            q.CommandText = "SELECT name, color, rarity, gih_wr, gih_games, image_url FROM ratings WHERE set_code = $s AND format = $f";
-            q.Parameters.AddWithValue("$s", setCode);
-            q.Parameters.AddWithValue("$f", format);
-            using var r = q.ExecuteReader();
-            while (r.Read())
-                list.Add(new CardRating(r.GetString(0), r.GetString(1), r.GetString(2),
-                    r.IsDBNull(3) ? null : r.GetDouble(3), r.GetInt32(4), r.IsDBNull(5) ? null : r.GetString(5)));
-        }
-        return (list, fetched);
+        var names = new List<string>();
+        using (var q = Cmd(c, "SELECT name FROM game_cards WHERE set_code = $s AND format = $f ORDER BY idx", ("$s", setCode), ("$f", format)))
+        using (var r = q.ExecuteReader())
+            while (r.Read()) names.Add(r.GetString(0));
+        if (names.Count == 0) return null;
+        var totals = new GameTotals(names);
+        using (var q = Cmd(c, "SELECT idx, deck, copies, wins FROM game_counts WHERE set_code = $s AND format = $f", ("$s", setCode), ("$f", format)))
+        using (var r = q.ExecuteReader())
+            while (r.Read()) totals.AddInHand((DeckColors)r.GetInt32(1), r.GetInt32(0), r.GetInt64(2), r.GetInt64(3));
+        using (var q = Cmd(c, "SELECT deck, games, wins FROM game_decks WHERE set_code = $s AND format = $f", ("$s", setCode), ("$f", format)))
+        using (var r = q.ExecuteReader())
+            while (r.Read()) totals.AddGames((DeckColors)r.GetInt32(0), r.GetInt64(1), r.GetInt64(2));
+        return new StoredTotals(totals, version, published, checkedUtc);
     }
 
     public void SaveFingerprint(string setCode, StoredFingerprint f)
     {
         using var c = Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = """
-            INSERT OR REPLACE INTO fingerprints (set_code, name, scryfall_id, image_url, full_hash, art_hash, layout, border, version)
-            VALUES ($s, $n, $i, $u, $fh, $ah, $l, $b, $v)
-            """;
-        cmd.Parameters.AddWithValue("$s", setCode);
-        cmd.Parameters.AddWithValue("$n", f.Name);
-        cmd.Parameters.AddWithValue("$i", f.ScryfallId);
-        cmd.Parameters.AddWithValue("$u", f.ImageUrl);
-        cmd.Parameters.AddWithValue("$fh", unchecked((long)f.Fingerprint.FullHash));
-        cmd.Parameters.AddWithValue("$ah", unchecked((long)f.Fingerprint.ArtHash));
-        var bytes = new byte[f.Fingerprint.Layout.Length * sizeof(float)];
-        Buffer.BlockCopy(f.Fingerprint.Layout, 0, bytes, 0, bytes.Length);
-        cmd.Parameters.AddWithValue("$l", bytes);
-        cmd.Parameters.AddWithValue("$b", (int)f.Fingerprint.Border);
-        cmd.Parameters.AddWithValue("$v", FingerprintVersion);
-        cmd.ExecuteNonQuery();
+        var fp = f.Fingerprint;
+        Exec(c, """
+            INSERT OR REPLACE INTO fingerprints (set_code, name, scryfall_id, image_url, full_hash, art_hash, layout, border, art_color, version)
+            VALUES ($s, $n, $i, $u, $fh, $ah, $l, $b, $ac, $v)
+            """,
+            ("$s", setCode), ("$n", f.Name), ("$i", f.ScryfallId), ("$u", f.ImageUrl),
+            ("$fh", unchecked((long)fp.FullHash)), ("$ah", unchecked((long)fp.ArtHash)),
+            ("$l", ToBytes(fp.Layout)), ("$b", (int)fp.Border), ("$ac", ToBytes(fp.ArtColor)), ("$v", FingerprintVersion));
     }
 
     /// <summary>Fingerprints for a set computed with the current algorithm version, keyed by <see cref="CardRating.NameKey"/>.</summary>
     public Dictionary<string, StoredFingerprint> LoadFingerprints(string setCode)
     {
         using var c = Open();
-        using var q = c.CreateCommand();
-        q.CommandText = "SELECT name, scryfall_id, image_url, full_hash, art_hash, layout, border FROM fingerprints WHERE set_code = $s AND version = $v";
-        q.Parameters.AddWithValue("$s", setCode);
-        q.Parameters.AddWithValue("$v", FingerprintVersion);
+        using var q = Cmd(c, """
+            SELECT name, scryfall_id, image_url, full_hash, art_hash, layout, border, art_color
+            FROM fingerprints WHERE set_code = $s AND version = $v
+            """, ("$s", setCode), ("$v", FingerprintVersion));
         var result = new Dictionary<string, StoredFingerprint>();
         using var r = q.ExecuteReader();
         while (r.Read())
         {
-            var bytes = (byte[])r.GetValue(5);
-            var layout = new float[bytes.Length / sizeof(float)];
-            Buffer.BlockCopy(bytes, 0, layout, 0, bytes.Length);
-            var fp = new CardFingerprint(unchecked((ulong)r.GetInt64(3)), unchecked((ulong)r.GetInt64(4)), layout, (byte)r.GetInt32(6));
+            var fp = new CardFingerprint(unchecked((ulong)r.GetInt64(3)), unchecked((ulong)r.GetInt64(4)),
+                ToFloats((byte[])r.GetValue(5)), (byte)r.GetInt32(6), ToFloats((byte[])r.GetValue(7)));
             var name = r.GetString(0);
             result[CardRating.NameKey(name)] = new StoredFingerprint(name, r.GetString(1), r.GetString(2), fp);
         }
         return result;
+    }
+
+    private static byte[] ToBytes(float[] v)
+    {
+        var b = new byte[v.Length * sizeof(float)];
+        Buffer.BlockCopy(v, 0, b, 0, b.Length);
+        return b;
+    }
+
+    private static float[] ToFloats(byte[] b)
+    {
+        var v = new float[b.Length / sizeof(float)];
+        Buffer.BlockCopy(b, 0, v, 0, b.Length);
+        return v;
+    }
+
+    private static SqliteParameter[] Params(SqliteCommand cmd, params string[] names) =>
+        names.Select(n => cmd.Parameters.Add(new SqliteParameter { ParameterName = n })).ToArray(); // type follows the value
+
+    private static SqliteCommand Cmd(SqliteConnection c, string sql, params (string, object)[] args)
+    {
+        var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (n, v) in args) cmd.Parameters.AddWithValue(n, v);
+        return cmd;
+    }
+
+    private static void Exec(SqliteConnection c, string sql, params (string, object)[] args)
+    {
+        using var cmd = Cmd(c, sql, args);
+        cmd.ExecuteNonQuery();
     }
 }

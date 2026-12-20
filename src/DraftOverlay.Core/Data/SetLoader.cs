@@ -1,131 +1,115 @@
-using DraftOverlay.Core.Detection;
 using System.Text.RegularExpressions;
+using DraftOverlay.Core.Detection;
 using DraftOverlay.Core.Imaging;
 
 namespace DraftOverlay.Core.Data;
 
-public sealed record LoadProgress(string Message, int Done, int Total);
+/// <summary>Progress for the UI. <see cref="Fraction"/> is null while the length of a step is unknown.</summary>
+public sealed record LoadProgress(string Message, double? Fraction);
 
-public sealed record SetLoadResult(CardIndex Index, int RatedCards, int ReferenceCards, IReadOnlyList<string> Warnings);
+/// <summary>Turns a JPEG or PNG into brightness and colour planes. Supplied by the app (Windows' own decoder).</summary>
+public delegate (GrayImage Luma, Chroma? Chroma) ImageDecoder(byte[] file);
+
+/// <summary>Thrown when 17Lands has no public game file for the set and format (yet).</summary>
+public sealed class NoGameDataException(string message) : Exception(message);
+
+/// <summary>Everything the overlay needs for one set and format.</summary>
+public sealed class LoadedSet(string setCode, string format, CardIndex index, GameTotals totals, DateTimeOffset? published,
+    int missingPictures, IReadOnlyList<string> warnings)
+{
+    public string SetCode { get; } = setCode;
+    public string Format { get; } = format;
+    public CardIndex Index { get; } = index;
+    public GameTotals Totals { get; } = totals;
+    /// <summary>When 17Lands last updated the game file.</summary>
+    public DateTimeOffset? Published { get; } = published;
+    public int MissingPictures { get; } = missingPictures;
+    public IReadOnlyList<string> Warnings { get; } = warnings;
+
+    /// <summary>Numbers for a choice of deck colours: sums stored counts, so it is cheap to call on every click.</summary>
+    public RatingsView RatingsFor(DeckColors colors) => RatingsView.Build(Totals, colors);
+}
 
 /// <summary>
-/// Builds the <see cref="CardIndex"/> for a chosen set:
-///   1. 17Lands ratings (cached in SQLite; refreshed when older than <see cref="RatingsMaxAge"/>; cache used if 17Lands is down)
-///   2. letter grades
-///   3. Scryfall card list + reference images, fingerprinted once and cached in SQLite.
-/// Every network call goes through <see cref="RetryPolicy"/>; a single card that still fails is skipped and reported
-/// rather than failing the whole set.
+/// Gets a set ready:
+///   1. 17Lands game counts: from the local cache when 17Lands' file has not changed, otherwise by downloading the
+///      public game file for the set and format (all games ever recorded) and adding it up.
+///   2. Scryfall reference pictures for the set and its bonus sheets, fingerprinted once and cached.
+/// Every network call is retried; one card picture that still fails is skipped and reported instead of failing the set.
 /// </summary>
 public sealed class SetLoader
 {
     private readonly SeventeenLandsClient _lands;
     private readonly ScryfallClient _scryfall;
     private readonly CardDatabase _db;
-    private readonly Func<byte[], GrayImage> _decode;
-    private readonly GradeCalculator _grades;
+    private readonly ImageDecoder _decode;
+    private readonly string _tempFolder;
 
-    public TimeSpan RatingsMaxAge { get; init; } = TimeSpan.FromHours(6);
+    /// <summary>How long a cached file is trusted before asking 17Lands whether it changed.</summary>
+    public TimeSpan CheckInterval { get; init; } = TimeSpan.FromHours(24);
     public int MaxParallelDownloads { get; init; } = 4;
+    /// <summary>Games in the 17Lands file from which cards it never saw are left out of the picture download.</summary>
+    public long MinGamesToTrimCardList { get; init; } = 20_000;
 
-    public SetLoader(SeventeenLandsClient lands, ScryfallClient scryfall, CardDatabase db,
-        Func<byte[], GrayImage> decodeImage, GradeCalculator? grades = null)
+    public SetLoader(SeventeenLandsClient lands, ScryfallClient scryfall, CardDatabase db, ImageDecoder decode, string? tempFolder = null)
     {
-        _lands = lands;
-        _scryfall = scryfall;
-        _db = db;
-        _decode = decodeImage;
-        _grades = grades ?? new GradeCalculator();
+        (_lands, _scryfall, _db, _decode) = (lands, scryfall, db, decode);
+        _tempFolder = tempFolder ?? Path.Combine(Path.GetTempPath(), "MtgDraftOverlay");
     }
 
-    private static readonly Regex ScryfallPath = new(@"/(front|back)/([0-9a-f])/([0-9a-f])/([0-9a-f-]{36})\.", RegexOptions.Compiled);
-
-    /// <summary>
-    /// 17Lands links card images on its own CDN as .webp, which Windows GDI cannot decode. The path contains the
-    /// Scryfall id, so it is rewritten to the matching Scryfall JPEG. Returns null if the link is unusable.
-    /// </summary>
-    public static string? ToScryfallImageUrl(string? url)
-    {
-        if (string.IsNullOrEmpty(url)) return null;
-        var m = ScryfallPath.Match(url);
-        if (m.Success)
-            return $"https://cards.scryfall.io/normal/{m.Groups[1].Value}/{m.Groups[2].Value}/{m.Groups[3].Value}/{m.Groups[4].Value}.jpg";
-        return url.Contains(".webp", StringComparison.OrdinalIgnoreCase) ? null : url;
-    }
-
-    public async Task<SetLoadResult> LoadAsync(string setCode, string format, IProgress<LoadProgress>? progress = null,
-        CancellationToken ct = default)
+    public async Task<LoadedSet> LoadAsync(string setCode, string format, IReadOnlyList<string>? bonusSets = null,
+        IProgress<LoadProgress>? progress = null, CancellationToken ct = default)
     {
         setCode = setCode.Trim().ToUpperInvariant();
         var warnings = new List<string>();
 
-        // 1. Ratings
-        progress?.Report(new LoadProgress($"Fetching 17Lands ratings for {setCode} ({format})...", 0, 0));
-        var (cached, fetchedUtc) = _db.LoadRatings(setCode, format);
-        IReadOnlyList<CardRating> ratings;
-        if (cached.Count > 0 && fetchedUtc is { } f && DateTime.UtcNow - f < RatingsMaxAge)
-        {
-            ratings = cached;
-        }
-        else
-        {
-            try
-            {
-                ratings = await _lands.GetCardRatingsAsync(setCode, format, ct: ct).ConfigureAwait(false);
-                _db.SaveRatings(setCode, format, ratings, DateTime.UtcNow);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-            {
-                if (cached.Count == 0) throw new InvalidOperationException($"Could not get 17Lands data for {setCode}: {ex.Message}", ex);
-                warnings.Add($"17Lands unreachable ({ex.Message}); using cached ratings from {fetchedUtc:g} UTC.");
-                ratings = cached;
-            }
-        }
-        if (ratings.Count == 0) warnings.Add($"17Lands returned no cards for {setCode} {format}.");
-        ratings = _grades.Apply(ratings);
-        if (ratings.Count > 0 && ratings.All(r => r.Grade is null))
-            warnings.Add($"17Lands has no cards with enough games to grade for {setCode} {format}. It currently serves public " +
-                         "data mainly for the newest set and format; cards will be recognised but shown without a grade.");
+        var stored = await GetTotalsAsync(setCode, format, warnings, progress, ct).ConfigureAwait(false);
+        var totals = stored.Totals;
 
-        // 2. Which cards need a reference fingerprint
+        // Reference pictures: the set, its bonus sheets, and any other card 17Lands saw in this set's games.
+        progress?.Report(new LoadProgress("Getting the card list from Scryfall...", null));
         var fingerprints = _db.LoadFingerprints(setCode);
         var wanted = new Dictionary<string, ScryfallCard>();
-        progress?.Report(new LoadProgress($"Fetching Scryfall card list for {setCode}...", 0, 0));
         bool scryfallOk = true;
-        try
+        foreach (var code in new[] { setCode }.Concat(bonusSets ?? []))
         {
-            foreach (var c in await _scryfall.GetSetCardsAsync(setCode, ct).ConfigureAwait(false))
-                wanted.TryAdd(CardRating.NameKey(c.Name), c);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            scryfallOk = false;
-            warnings.Add($"Scryfall set list failed ({ex.Message}); using cached images only.");
-        }
-
-        // Cards 17Lands rates for this set that are not in the Scryfall set (bonus sheet / special guests).
-        foreach (var r in ratings)
-        {
-            if (wanted.ContainsKey(r.Key) || fingerprints.ContainsKey(r.Key)) continue;
-            if (!scryfallOk)
-            {
-                // Do not hammer a site that is already failing; 17Lands' own image link is good enough.
-                if (ToScryfallImageUrl(r.ImageUrl) is { } fallback) wanted[r.Key] = new ScryfallCard("17lands", r.Name, setCode, fallback);
-                continue;
-            }
             try
             {
-                var byName = await _scryfall.GetByNameAsync(r.Name, ct).ConfigureAwait(false);
-                if (byName is not null) wanted[r.Key] = byName;
-                else if (ToScryfallImageUrl(r.ImageUrl) is { } url) wanted[r.Key] = new ScryfallCard("17lands", r.Name, setCode, url);
+                foreach (var c in await _scryfall.GetSetCardsAsync(code, ct).ConfigureAwait(false))
+                    wanted.TryAdd(CardRating.NameKey(c.Name), c);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-                if (ToScryfallImageUrl(r.ImageUrl) is { } url) wanted[r.Key] = new ScryfallCard("17lands", r.Name, setCode, url);
-                else warnings.Add($"No image for '{r.Name}': {ex.Message}");
+                scryfallOk = false;
+                warnings.Add($"Scryfall card list for {code} failed ({ex.Message}); using pictures already downloaded.");
+            }
+        }
+        var overall = totals.Ratings(DeckColors.None);
+        if (scryfallOk)
+        {
+            foreach (var r in overall.Where(r => r.GihGames > 0 && !CardRating.IsBasicLand(r.Name)))
+            {
+                if (wanted.ContainsKey(r.Key) || fingerprints.ContainsKey(r.Key)) continue;
+                try
+                {
+                    if (await _scryfall.GetByNameAsync(r.Name, ct).ConfigureAwait(false) is { } byName) wanted[r.Key] = byName;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    warnings.Add($"No picture for '{r.Name}': {ex.Message}");
+                }
             }
         }
 
-        // 3. Download + fingerprint what is missing from the cache
+        // A set's Scryfall list also holds cards that are never in draft packs (starter decks, promos, bonus sheets of
+        // other products). With a well-filled 17Lands file, only cards seen in its games are worth a picture: this cuts
+        // the first download by more than half. A thin file (a new set, a small format) keeps them all.
+        if (totals.TotalGames >= MinGamesToTrimCardList)
+        {
+            var played = overall.Where(r => r.GihGames > 0).Select(r => r.Key).ToHashSet();
+            foreach (var key in wanted.Keys.Where(k => !played.Contains(k)).ToList()) wanted.Remove(key);
+        }
+
         var missing = wanted.Where(kv => !fingerprints.ContainsKey(kv.Key)).Select(kv => kv.Value).ToList();
         int done = 0, failed = 0;
         var gate = new object();
@@ -135,8 +119,8 @@ public sealed class SetLoader
                 try
                 {
                     var bytes = await _scryfall.DownloadImageAsync(card.ImageUrl, c).ConfigureAwait(false);
-                    var fp = CardFingerprint.Compute(_decode(bytes));
-                    var stored = new StoredFingerprint(card.Name, card.Id, card.ImageUrl, fp);
+                    var (luma, chroma) = _decode(bytes);
+                    var stored = new StoredFingerprint(card.Name, card.Id, card.ImageUrl, CardFingerprint.Compute(luma, chroma));
                     lock (gate)
                     {
                         _db.SaveFingerprint(setCode, stored);
@@ -146,17 +130,79 @@ public sealed class SetLoader
                 catch (Exception ex) when (ex is not OperationCanceledException || !c.IsCancellationRequested)
                 {
                     Interlocked.Increment(ref failed);
-                    lock (gate) warnings.Add($"Image for '{card.Name}' failed after retries: {ex.Message}");
+                    lock (gate) warnings.Add($"Picture of '{card.Name}' failed after retries: {ex.Message}");
                 }
                 int n = Interlocked.Increment(ref done);
-                progress?.Report(new LoadProgress($"Downloading card images {n}/{missing.Count}...", n, missing.Count));
+                progress?.Report(new LoadProgress($"Downloading card pictures {n} of {missing.Count}...", (double)n / missing.Count));
             }).ConfigureAwait(false);
 
         var refs = fingerprints.Values.Select(v => new ReferenceCard(v.Name, v.Fingerprint)).ToList();
-        if (refs.Count == 0) throw new InvalidOperationException($"No card images available for {setCode}; cannot detect cards.");
-        var index = new CardIndex(setCode, refs, ratings);
-        int rated = ratings.Count(r => r.Grade is not null);
-        progress?.Report(new LoadProgress($"{setCode} ready: {refs.Count} cards, {rated} graded.", refs.Count, refs.Count));
-        return new SetLoadResult(index, rated, refs.Count, warnings);
+        if (refs.Count == 0) throw new InvalidOperationException($"No card pictures available for {setCode}, so cards cannot be recognised.");
+        if (overall.All(r => r.Grade is null))
+            warnings.Add($"17Lands' {format} file for {setCode} has too few games to grade any card.");
+        progress?.Report(new LoadProgress($"{setCode} ready.", 1));
+        return new LoadedSet(setCode, format, new CardIndex(setCode, refs), totals, stored.Published, failed, warnings);
+    }
+
+    private async Task<StoredTotals> GetTotalsAsync(string setCode, string format, List<string> warnings,
+        IProgress<LoadProgress>? progress, CancellationToken ct)
+    {
+        var cached = _db.LoadTotals(setCode, format);
+        if (cached is not null && DateTime.UtcNow - cached.CheckedUtc < CheckInterval) return cached;
+
+        progress?.Report(new LoadProgress($"Checking 17Lands for {setCode} {format} game data...", null));
+        GameDataFile? file;
+        try
+        {
+            file = await _lands.ProbeAsync(setCode, format, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            if (cached is null) throw new InvalidOperationException($"Could not reach 17Lands: {ex.Message}", ex);
+            warnings.Add($"17Lands unreachable ({ex.Message}); showing stored numbers.");
+            return cached;
+        }
+        if (file is null)
+        {
+            if (cached is not null) return cached;
+            throw new NoGameDataException(
+                $"17Lands has not published {format} game data for {setCode} yet. Files usually appear about three weeks " +
+                "after a set's release. Try another format, or an earlier set.");
+        }
+        if (cached is not null && cached.Version is not null && cached.Version == file.Version)
+        {
+            _db.TouchTotals(setCode, format, DateTime.UtcNow);
+            return cached;
+        }
+
+        try
+        {
+            string size = file.Size is long s ? $" ({s / 1_048_576.0:0} MB)" : "";
+            var download = new Progress<(long Done, long? Total)>(p => progress?.Report(new LoadProgress(
+                $"Downloading 17Lands {setCode} {format} game data{size}...", p.Total > 0 ? (double)p.Done / p.Total : null)));
+            var path = Path.Combine(_tempFolder, $"{setCode}.{format}.csv.gz");
+            var totalsTask = _lands.LoadTotalsAsync(file, path, download, ct);
+            var totals = await totalsTask.ConfigureAwait(false);
+            progress?.Report(new LoadProgress($"Added up {totals.TotalGames:N0} games.", null));
+            _db.SaveTotals(setCode, format, totals, file.Version, file.LastModified, DateTime.UtcNow);
+            return new StoredTotals(totals, file.Version, file.LastModified, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (cached is not null && (ex is not OperationCanceledException || !ct.IsCancellationRequested))
+        {
+            warnings.Add($"Updating 17Lands data failed ({ex.Message}); showing stored numbers.");
+            return cached;
+        }
+    }
+
+    private static readonly Regex ScryfallPath = new(@"/(front|back)/([0-9a-f])/([0-9a-f])/([0-9a-f-]{36})\.", RegexOptions.Compiled);
+
+    /// <summary>Rewrites a 17Lands .webp card link to the matching Scryfall JPEG (Windows cannot decode WebP).</summary>
+    public static string? ToScryfallImageUrl(string? url)
+    {
+        if (string.IsNullOrEmpty(url)) return null;
+        var m = ScryfallPath.Match(url);
+        if (m.Success)
+            return $"https://cards.scryfall.io/normal/{m.Groups[1].Value}/{m.Groups[2].Value}/{m.Groups[3].Value}/{m.Groups[4].Value}.jpg";
+        return url.Contains(".webp", StringComparison.OrdinalIgnoreCase) ? null : url;
     }
 }

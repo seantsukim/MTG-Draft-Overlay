@@ -1,4 +1,3 @@
-using DraftOverlay.Core.Data;
 using DraftOverlay.Core.Imaging;
 
 namespace DraftOverlay.Core.Detection;
@@ -10,72 +9,70 @@ public enum CardStatus
 {
     /// <summary>Matched to a card in the set and 17Lands has a grade for it.</summary>
     Rated,
-    /// <summary>Matched, but 17Lands has too few games to grade it (or no data at all).</summary>
+    /// <summary>Matched, but 17Lands has too few games to grade it (or it is a basic land).</summary>
     NoRatingData,
-    /// <summary>Looks like an MTG card but could not be matched: shown with a warning outline.</summary>
+    /// <summary>Looks like an MTG card but could not be matched: shown with warning corner marks.</summary>
     Unidentified,
 }
 
-public sealed record Identification(CardStatus Status, string? Name, CardRating? Rating, int Distance, double FrameScore);
+/// <summary>Result of identifying one rectangle. <see cref="Name"/> is null for an unidentified Magic card.</summary>
+public sealed record Identification(string? Name, int ArtDistance, float ColorSimilarity, double FrameScore)
+{
+    public bool IsIdentified => Name is not null;
+}
 
 public sealed class IdentifierOptions
 {
-    /// <summary>
-    /// Max combined Hamming distance (out of 128) to accept a match. The same card typically lands at 2-22 (worst at
-    /// tiny sizes); a different card with the same frame lands around 32-45, and unrelated images around 64.
-    /// </summary>
-    public int MaxMatchDistance { get; set; } = 28;
-    /// <summary>Correlation with the set's average card frame above which an unmatched rectangle is treated as an MTG card.</summary>
+    /// <summary>Art-hash radius (out of 64) for the shortlist of candidate cards.</summary>
+    public int ShortlistRadius { get; set; } = 24;
+    /// <summary>Art-hash distance at which a match is accepted on shape alone (colour may be off, e.g. foil glare).</summary>
+    public int StrongArtDistance { get; set; } = 12;
+    /// <summary>Colour similarity needed for shortlist matches that are not strong on shape alone.</summary>
+    public float MinColorSimilarity { get; set; } = 0.80f;
+    /// <summary>Correlation with the set's average card frame above which an unmatched rectangle counts as an MTG card.</summary>
     public double MinFrameScore { get; set; } = 0.55;
+    /// <summary>Sanity floor for matched cards so a chance hash collision on a photo cannot produce an overlay.</summary>
+    public double MinMatchedFrameScore { get; set; } = 0.10;
     /// <summary>
-    /// How far (0-255) a rectangle's border brightness may be from the set's typical border before it is considered a
-    /// different kind of card. MTG borders are black; most other games use yellow, white or silver borders.
+    /// Frame correlation needed for a match that rests on colour rather than a strong art-hash match. Real Magic
+    /// frames score about 0.75-0.95; other games' cards with similar-looking art score far lower.
+    /// </summary>
+    public double MinColorMatchFrameScore { get; set; } = 0.40;
+    /// <summary>
+    /// How far (0-255) an unmatched rectangle's border brightness may be from the set's typical (black) border before it
+    /// is treated as some other kind of card. Not applied to matched cards, whose art already proves what they are.
     /// </summary>
     public int MaxBorderDifference { get; set; } = 50;
-    /// <summary>
-    /// Extra border tolerance for small cards, where the border is only a pixel or two wide and blends with the
-    /// background. Added in full at 0 px height, fading to nothing at <see cref="SmallCardHeight"/>.
-    /// </summary>
+    /// <summary>Extra border tolerance for small cards, fading out at <see cref="SmallCardHeight"/>.</summary>
     public int SmallCardBorderSlack { get; set; } = 40;
     public double SmallCardHeight { get; set; } = 100;
-    /// <summary>Sanity floor for matched cards so a hash collision on, e.g., a photo cannot produce an overlay.</summary>
-    public double MinMatchedFrameScore { get; set; } = 0.15;
 }
 
 /// <summary>
-/// Everything needed to identify cards of one set: a BK-tree of reference fingerprints (O(M) storage, sub-linear
-/// queries), the set's average frame layout, and ratings keyed by name.
+/// The reference cards of one set: a BK-tree over art hashes (O(M) storage, sub-linear shortlist queries) and the
+/// set's average frame layout and border brightness for spotting Magic cards that cannot be named.
 /// </summary>
 public sealed class CardIndex
 {
-    private readonly BkTree<ReferenceCard> _tree = new((a, b) => a.Fingerprint.Distance(b.Fingerprint));
-    private readonly Dictionary<string, CardRating> _ratings;
+    private readonly BkTree<ReferenceCard> _tree = new((a, b) => a.Fingerprint.ArtDistance(b.Fingerprint));
 
     public string SetCode { get; }
     public float[] FrameTemplate { get; }
-    /// <summary>Median border brightness of the set's reference images (near-black for normal MTG cards).</summary>
     public byte TypicalBorder { get; }
     public int ReferenceCount => _tree.Count;
 
-    public CardIndex(string setCode, IEnumerable<ReferenceCard> references, IEnumerable<CardRating> ratings)
+    public CardIndex(string setCode, IEnumerable<ReferenceCard> references)
     {
         SetCode = setCode;
         var refs = references.ToList();
         foreach (var r in refs) _tree.Add(r);
-        _ratings = new Dictionary<string, CardRating>();
-        foreach (var r in ratings) _ratings.TryAdd(r.Key, r);
         FrameTemplate = BuildTemplate(refs);
         var borders = refs.Select(r => r.Fingerprint.Border).Order().ToList();
         TypicalBorder = borders.Count == 0 ? (byte)0 : borders[borders.Count / 2];
     }
 
-    public CardRating? RatingFor(string name) => _ratings.GetValueOrDefault(CardRating.NameKey(name));
-
-    public (ReferenceCard? Card, int Distance) Nearest(CardFingerprint fp, int maxDistance)
-    {
-        var (item, d, found) = _tree.FindNearest(new ReferenceCard("", fp), maxDistance);
-        return found ? (item, d) : (null, int.MaxValue);
-    }
+    public List<(ReferenceCard Card, int Distance)> Shortlist(CardFingerprint fp, int radius) =>
+        _tree.FindWithin(new ReferenceCard("", fp), radius);
 
     /// <summary>Pearson correlation between a candidate's layout thumbnail and the set's mean card layout.</summary>
     public double FrameScore(CardFingerprint fp)
@@ -93,7 +90,6 @@ public sealed class CardIndex
         var mean = new double[n];
         foreach (var r in refs)
             for (int i = 0; i < n; i++) mean[i] += r.Fingerprint.Layout[i];
-        // Re-standardize the mean so the dot product above is a true correlation.
         double m = mean.Average();
         double sd = Math.Sqrt(mean.Sum(v => (v - m) * (v - m)) / n);
         if (sd < 1e-9) sd = 1;
@@ -108,26 +104,36 @@ public sealed class CardIdentifier
     public CardIdentifier(IdentifierOptions? options = null) => _o = options ?? new IdentifierOptions();
 
     /// <summary>
-    /// Returns null when the rectangle is not an MTG card (another game's card, a window, a photo...).
-    /// <paramref name="pixelHeight"/> is the card's height in the analysed frame.
+    /// Names the card from its art: a shortlist by art-hash distance, then the candidate whose art colours agree best.
+    /// Returns an unnamed identification for an unmatched rectangle that looks like a Magic card, and null for
+    /// anything else (another game's card, a window, a photo...). <paramref name="pixelHeight"/> is the card's height
+    /// in the analysed frame.
     /// </summary>
     public Identification? Identify(CardIndex index, CardFingerprint fp, double pixelHeight = double.MaxValue)
     {
+        double frame = index.FrameScore(fp);
         double small = Math.Clamp(1 - pixelHeight / _o.SmallCardHeight, 0, 1);
         double borderTolerance = _o.MaxBorderDifference + _o.SmallCardBorderSlack * small;
-        double frame = index.FrameScore(fp);
-        var (card, distance) = index.Nearest(fp, _o.MaxMatchDistance);
-        // A match must also agree on the border, so a different game's card cannot borrow an MTG card's identity.
-        if (card is not null && frame >= _o.MinMatchedFrameScore &&
-            Math.Abs(fp.Border - card.Fingerprint.Border) <= borderTolerance)
+        if (frame >= _o.MinMatchedFrameScore)
         {
-            var rating = index.RatingFor(card.Name);
-            var status = rating?.Grade is not null && rating.GihWinRate is not null ? CardStatus.Rated : CardStatus.NoRatingData;
-            return new Identification(status, card.Name, rating, distance, frame);
+            ReferenceCard? best = null;
+            int bestD = int.MaxValue;
+            float bestC = -1;
+            foreach (var (card, d) in index.Shortlist(fp, _o.ShortlistRadius))
+            {
+                float color = fp.ColorSimilarity(card.Fingerprint);
+                // A weaker art match must also look like this Magic card: its frame and its border colour.
+                bool accepted = d <= _o.StrongArtDistance
+                    || (color >= _o.MinColorSimilarity && frame >= _o.MinColorMatchFrameScore
+                        && Math.Abs(fp.Border - card.Fingerprint.Border) <= borderTolerance);
+                // Prefer agreement on both shape and colour: score = colour minus a penalty per differing hash bit.
+                if (accepted && (best is null || color - d * 0.01f > bestC - bestD * 0.01f))
+                    (best, bestD, bestC) = (card, d, color);
+            }
+            if (best is not null) return new Identification(best.Name, bestD, bestC, frame);
         }
+
         bool mtgBorder = Math.Abs(fp.Border - index.TypicalBorder) <= borderTolerance;
-        return frame >= _o.MinFrameScore && mtgBorder
-            ? new Identification(CardStatus.Unidentified, null, null, distance, frame)
-            : null;
+        return frame >= _o.MinFrameScore && mtgBorder ? new Identification(null, int.MaxValue, 0, frame) : null;
     }
 }

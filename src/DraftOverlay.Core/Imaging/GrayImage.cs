@@ -54,6 +54,44 @@ public sealed class GrayImage
         return img;
     }
 
+    /// <summary>
+    /// Like <see cref="FromBgra(byte*, int, int, int, int, GrayImage?)"/> but also returns the two colour-difference
+    /// planes (Cb, Cr, centred on 128), used to compare card art by colour.
+    /// </summary>
+    public static unsafe (GrayImage Luma, Chroma Chroma) FromBgraWithChroma(byte* bgra, int width, int height, int stride, int factor,
+        (GrayImage, Chroma)? reuse = null)
+    {
+        int ow = width / factor, oh = height / factor;
+        bool fits = reuse is { } r && r.Item1.Width == ow && r.Item1.Height == oh;
+        var y = fits ? reuse!.Value.Item1 : new GrayImage(ow, oh);
+        var c = fits ? reuse!.Value.Item2 : new Chroma(new GrayImage(ow, oh), new GrayImage(ow, oh));
+        int area = factor * factor;
+        for (int oy = 0; oy < oh; oy++)
+            for (int ox = 0; ox < ow; ox++)
+            {
+                int sr = 0, sg = 0, sb = 0;
+                for (int dy = 0; dy < factor; dy++)
+                {
+                    byte* row = bgra + (long)(oy * factor + dy) * stride + ox * factor * 4;
+                    for (int dx = 0; dx < factor; dx++, row += 4) { sb += row[0]; sg += row[1]; sr += row[2]; }
+                }
+                int i = oy * ow + ox;
+                double rr = (double)sr / area, gg = (double)sg / area, bb = (double)sb / area;
+                y.Pixels[i] = (byte)Math.Clamp((int)(0.299 * rr + 0.587 * gg + 0.114 * bb + 0.5), 0, 255);
+                c.Cb.Pixels[i] = (byte)Math.Clamp((int)(128 - 0.169 * rr - 0.331 * gg + 0.5 * bb + 0.5), 0, 255);
+                c.Cr.Pixels[i] = (byte)Math.Clamp((int)(128 + 0.5 * rr - 0.419 * gg - 0.081 * bb + 0.5), 0, 255);
+            }
+        return (y, c);
+    }
+
+    public static (GrayImage Luma, Chroma Chroma) FromBgraWithChroma(byte[] bgra, int width, int height, int stride, int factor)
+    {
+        unsafe
+        {
+            fixed (byte* p = bgra) return FromBgraWithChroma(p, width, height, stride, factor);
+        }
+    }
+
     public static GrayImage FromBgra(byte[] bgra, int width, int height, int stride, int factor, GrayImage? reuse = null)
     {
         unsafe
@@ -106,6 +144,9 @@ public sealed class GrayImage
 
     public GrayImage Clone() => new(Width, Height, (byte[])Pixels.Clone());
 }
+
+/// <summary>Colour-difference planes (Cb, Cr) matching a <see cref="GrayImage"/> pixel for pixel; 128 = no colour.</summary>
+public sealed record Chroma(GrayImage Cb, GrayImage Cr);
 
 /// <summary>Floating point rectangle. Used for card bounds in both frame and screen coordinates.</summary>
 public readonly record struct RectF(double X, double Y, double Width, double Height)

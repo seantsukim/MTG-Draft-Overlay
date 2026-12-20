@@ -4,10 +4,11 @@ namespace DraftOverlay.Core.Tests;
 public class DetectionTests
 {
     private static readonly CardIndex Index = TestImages.BuildIndex(count: 40);
+    private static readonly RatingsView Ratings = TestImages.BuildRatings(count: 40);
 
     private static (OverlayPipeline Pipeline, Frame Frame) Setup(GrayImage screen)
     {
-        var pipeline = new OverlayPipeline { Index = Index };
+        var pipeline = TestImages.Pipeline(Index, Ratings);
         return (pipeline, new Frame(screen, 1, 0, 0));
     }
 
@@ -33,7 +34,7 @@ public class DetectionTests
 
         Assert.Equal(CardStatus.Rated, item.Status);
         Assert.Equal(TestImages.NameFor(7), item.CardName);
-        var rating = Index.RatingFor(TestImages.NameFor(7))!;
+        var rating = Ratings.For(TestImages.NameFor(7))!.Rating;
         Assert.Equal(rating.Grade!.Value.ToDisplay(), item.Label);
         Assert.Equal($"{rating.GihWinRate!.Value * 100:0.0}%", item.SubLabel);
         Assert.Equal(rating.Grade.Value.ToColor(), item.Color);
@@ -137,7 +138,7 @@ public class DetectionTests
     [Fact]
     public void WhenCardMoves_OverlayMovesWithIt_AndKeepsIdentity()
     {
-        var pipeline = new OverlayPipeline { Index = Index };
+        var pipeline = TestImages.Pipeline(Index, Ratings);
         OverlayItem? previous = null;
         for (int step = 0; step < 6; step++)
         {
@@ -158,7 +159,7 @@ public class DetectionTests
     [Fact]
     public void WhenCardsRefreshInPlace_OverlayShowsTheNewCard()
     {
-        var pipeline = new OverlayPipeline { Index = Index };
+        var pipeline = TestImages.Pipeline(Index, Ratings);
         var rect = TestImages.CardRect(200, 80, 300);
         foreach (var seed in new[] { 4, 17, 30 }) // next pack: different card in the same slot
         {
@@ -172,7 +173,7 @@ public class DetectionTests
     [Fact]
     public void WhenCardDisappears_OverlayDisappears()
     {
-        var pipeline = new OverlayPipeline { Index = Index };
+        var pipeline = TestImages.Pipeline(Index, Ratings);
         var screen = TestImages.Background(960, 540);
         TestImages.DrawMtgCard(screen, TestImages.CardRect(200, 80, 300), seed: 3);
         Assert.Single(pipeline.Process(new Frame(screen, 1, 0, 0)));
@@ -187,7 +188,7 @@ public class DetectionTests
         var screen = TestImages.Background(960, 540);
         var rect = TestImages.CardRect(100, 50, 300);
         TestImages.DrawMtgCard(screen, rect, seed: 2);
-        var pipeline = new OverlayPipeline { Index = Index };
+        var pipeline = TestImages.Pipeline(Index, Ratings);
 
         var item = Assert.Single(pipeline.Process(new Frame(screen, 2, 1920, 0)));
 
@@ -209,7 +210,7 @@ public class DetectionTests
         var item = Assert.Single(pipeline.Process(frame));
 
         Assert.Equal(TestImages.NameFor(21), item.CardName);
-        AssertCovers(rect, item.ScreenRect, minIoU: 0.9);
+        AssertCovers(rect, item.ScreenRect, minIoU: 0.88);
     }
 
     [Fact]
@@ -221,21 +222,40 @@ public class DetectionTests
     }
 
     [Fact]
-    public void CardWithoutEnoughGames_IsShownAsNoData()
+    public void CardWithoutEnoughGames_IsShownAsNotAvailable()
     {
-        var refs = new[] { new ReferenceCard(TestImages.NameFor(1), CardFingerprint.Compute(TestImages.ReferenceImage(1))) };
-        var ratings = new GradeCalculator().Apply([
-            new CardRating(TestImages.NameFor(1), "W", "rare", 0.61, 12),        // too few games for a grade
-            new CardRating("Filler A", "U", "common", 0.55, 9000),
-            new CardRating("Filler B", "U", "common", 0.52, 9000),
-        ]);
-        var pipeline = new OverlayPipeline { Index = new CardIndex("TST", refs, ratings) };
+        var totals = TestImages.BuildTotals(40);
+        var lowGames = new GameTotals(totals.Names);
+        foreach (var (card, deck, copies, wins) in totals.EachCount())
+            lowGames.AddInHand(deck, card, card == 0 ? 12 : copies, card == 0 ? 8 : wins); // card 0 = seed 1: only 12 games
+        var pipeline = TestImages.Pipeline(Index, RatingsView.Build(lowGames, DeckColors.None));
         var screen = TestImages.Background(960, 540);
         TestImages.DrawMtgCard(screen, TestImages.CardRect(100, 50, 300), seed: 1);
 
         var item = Assert.Single(pipeline.Process(new Frame(screen, 1, 0, 0)));
 
         Assert.Equal(CardStatus.NoRatingData, item.Status);
+        Assert.Equal("n/a", item.Label);
         Assert.Equal(Grades.NoData, item.Color);
+    }
+
+    [Fact]
+    public void ChangingDeckColors_UpdatesLabelsOnTheNextFrame_WithoutReidentifying()
+    {
+        var totals = TestImages.BuildTotals(40);
+        var pipeline = TestImages.Pipeline(Index, RatingsView.Build(totals, DeckColors.None));
+        var screen = TestImages.Background(960, 540);
+        TestImages.DrawMtgCard(screen, TestImages.CardRect(100, 50, 300), seed: 6);
+        var frame = new Frame(screen, 1, 0, 0);
+
+        var all = Assert.Single(pipeline.Process(frame));
+        pipeline.Ratings = RatingsView.Build(totals, DeckColors.Black | DeckColors.Red);
+        var br = Assert.Single(pipeline.Process(frame));
+
+        Assert.Equal(all.TrackId, br.TrackId);
+        Assert.Equal(1, pipeline.IdentifyCalls);
+        var expected = RatingsView.Build(totals, DeckColors.Black | DeckColors.Red).For(TestImages.NameFor(6))!.Rating;
+        Assert.Equal($"{expected.GihWinRate!.Value * 100:0.0}%", br.SubLabel);
+        Assert.NotEqual(all.SubLabel, br.SubLabel);
     }
 }

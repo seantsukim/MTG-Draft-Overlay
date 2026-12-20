@@ -38,6 +38,27 @@ public sealed class BkTree<T>
         }
     }
 
+    /// <summary>Every item within <paramref name="radius"/> of the query, closest first (for a shortlist).</summary>
+    public List<(T Item, int Distance)> FindWithin(T query, int radius, int limit = 8)
+    {
+        var found = new List<(T, int)>();
+        if (_root is null) return found;
+        var stack = new Stack<Node>();
+        stack.Push(_root);
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            int d = _metric(query, node.Item);
+            if (d <= radius) found.Add((node.Item, d));
+            if (node.Children is null) continue;
+            foreach (var (edge, child) in node.Children)
+                if (edge >= d - radius && edge <= d + radius) stack.Push(child);
+        }
+        found.Sort((a, b) => a.Item2.CompareTo(b.Item2));
+        if (found.Count > limit) found.RemoveRange(limit, found.Count - limit);
+        return found;
+    }
+
     /// <summary>Closest item within <paramref name="maxDistance"/>, or <c>default</c> when nothing is close enough.</summary>
     public (T? Item, int Distance, bool Found) FindNearest(T query, int maxDistance)
     {
